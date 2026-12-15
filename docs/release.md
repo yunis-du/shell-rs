@@ -42,14 +42,20 @@ macOS 默认使用临时签名，生成可下载的 DMG 和更新 ZIP，但没�
 
 ```sh
 git push origin main
-git tag -a v0.1.19 -m "Release v0.1.19"
-git push origin v0.1.19
+git tag -a v0.1.24 -m "Release v0.1.24"
+git push origin v0.1.24
 ```
 
 [`release` 工作流](../.github/workflows/release.yml) 校验 tag 和版本号，打包 macOS Apple Silicon / Intel 的 DMG 和更新 ZIP、Windows x64 安装版和便携 ZIP，以及 Linux x86_64 和 ARM64 的 AppImage 与便携 tar.gz。所有构建成功后，工作流签名并校验产物，生成 `SHA256SUMS` 和签名更新清单，将它们一起发布到 [GitHub Releases](https://github.com/yunis-du/shell-rs/releases)。在 Actions 手动运行工作流只打包，可从运行详情下载产物。
 
+### 发布失败后重试
+
+先在 Actions 的运行摘要中确认触发方式。手动运行（`workflow_dispatch`）即使选中了 tag，也只会生成测试包。正式发布由推送 tag（`push`）触发，工作流会从该 tag 对应的提交读取两个更新日志，要求各有内容非空的正式版本章节。例如，`## [0.1.24-beta.2]` 无法代替 `## [0.1.24]`。
+
+如果只是运行器分配失败或上传时出现 `ENOTFOUND`，在原运行中选择 **Re-run jobs → Re-run failed jobs** 即可。重跑沿用原提交和触发方式。如果修复了更新日志，需要让发布标签指向包含修复的提交，单独推送 `main` 不会触发发布。
+
 强制更新已发布的 tag 时，如果对应 Release 允许修改，工作流会更新同一个 Release 的说明和产物，并最后上传更新清单。同版本重发不会向已经安装该版本的用户提示更新。
 
-正式版包含 `stable.json` 和 `beta.json`；像 `v0.1.19-beta.1` 这样的预发布版标记为 Pre-release，只包含 `beta.json`。客户端按语义版本选出所选通道的最新版，验签后从同一个 Release 下载当前平台的包，再校验大小和 SHA-256。清单结构见 [示例](../packaging/manifest.example.json)。
+正式版包含 `stable.json` 和 `beta.json`；像 `v0.1.24-beta.1` 这样的预发布版标记为 Pre-release，只包含 `beta.json`。客户端按语义版本选出所选通道的最新版，验签后从同一个 Release 下载当前平台的包，再校验大小和 SHA-256。清单结构见 [示例](../packaging/manifest.example.json)。
 
 此前从上游或本地脚本安装的版本不会自动迁移到 fork 的更新源。先从此仓库的 Releases 手动安装一次，以后由该分支更新。

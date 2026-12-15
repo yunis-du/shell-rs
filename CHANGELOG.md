@@ -4,6 +4,25 @@
 
 One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/release.yml`) takes the section with the tag’s version, as it is, for the GitHub release. ShellRS opens the fork’s English or Chinese changelog on GitHub from What’s new. Written in Markdown, for users.
 
+## [0.1.24]
+
+### Added
+
+- Open System status to compare Linux hosts side by side. Select a host to inspect processes, disks, GPUs and containers.
+- Send and receive files over XMODEM and YMODEM. In SFTP, open a terminal in the current folder or create and follow symbolic links.
+- Select several hosts to connect to them together. Open the connection log from an SSH or SFTP tab to diagnose login problems.
+
+### Changed
+
+- Double-click still selects a word. Enable Copy on select in terminal settings to copy both double-click and drag selections automatically.
+- The transfer queue shows progress for each active file. Remote files opened from the Files sidebar upload automatically when you save them.
+
+### Fixed
+
+- When you return from another app by clicking a split terminal, the pane with keyboard focus now lights up immediately.
+- Transfers in the Files sidebar continue when the remote shell exits.
+- Fixed a crash when entering Chinese with fcitx 4 on Linux X11.
+
 ## [0.1.24-beta.2]
 
 This fork keeps per-tab splits, quick snippets and GitHub updates. Usage statistics remain disabled. Duplicate session uses ⌘⌥⇧D / Ctrl+Alt+D and Reconnect uses ⌘⌥⇧R / Ctrl+Alt+Shift+R to avoid shortcut conflicts.
