@@ -12,12 +12,12 @@
   <a href="https://github.com/yunis-du/shell-rs/releases"><img src="https://img.shields.io/github/v/release/yunis-du/shell-rs?include_prereleases&label=release" alt="Release"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License: GPL-3.0"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="Platform: macOS | Windows | Linux">
-  <img src="https://img.shields.io/badge/rust-1.98-orange" alt="Rust 1.98">
+  <img src="https://img.shields.io/badge/rust-1.100-orange" alt="Rust 1.100">
   <a href="https://github.com/sponsors/since2006"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
   <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX-DO-FFB003.svg?logo=data:image/svg%2bxml;base64,DQo8c3ZnIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgd2lkdGg9IjEwMCIgaGVpZ2h0PSIxMDAiPjxwYXRoIGQ9Ik00Ni44Mi0uMDU1aDYuMjVxMjMuOTY5IDIuMDYyIDM4IDIxLjQyNmM1LjI1OCA3LjY3NiA4LjIxNSAxNi4xNTYgOC44NzUgMjUuNDV2Ni4yNXEtMi4wNjQgMjMuOTY4LTIxLjQzIDM4LTExLjUxMiA3Ljg4NS0yNS40NDUgOC44NzRoLTYuMjVxLTIzLjk3LTIuMDY0LTM4LjAwNC0yMS40M1EuOTcxIDY3LjA1Ni0uMDU0IDUzLjE4di02LjQ3M0MxLjM2MiAzMC43ODEgOC41MDMgMTguMTQ4IDIxLjM3IDguODE3IDI5LjA0NyAzLjU2MiAzNy41MjcuNjA0IDQ2LjgyMS0uMDU2IiBzdHlsZT0ic3Ryb2tlOm5vbmU7ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojZWNlY2VjO2ZpbGwtb3BhY2l0eToxIi8+PHBhdGggZD0iTTQ3LjI2NiAyLjk1N3EyMi41My0uNjUgMzcuNzc3IDE1LjczOGE0OS43IDQ5LjcgMCAwIDEgNi44NjcgMTAuMTU3cS00MS45NjQuMjIyLTgzLjkzIDAgOS43NS0xOC42MTYgMzAuMDI0LTI0LjM4N2E2MSA2MSAwIDAgMSA5LjI2Mi0xLjUwOCIgc3R5bGU9InN0cm9rZTpub25lO2ZpbGwtcnVsZTpldmVub2RkO2ZpbGw6IzE5MTkxOTtmaWxsLW9wYWNpdHk6MSIvPjxwYXRoIGQ9Ik03Ljk4IDcwLjkyNmMyNy45NzctLjAzNSA1NS45NTQgMCA4My45My4xMTNRODMuNDI2IDg3LjQ3MyA2Ni4xMyA5NC4wODZxLTE4LjgxIDYuNTQ0LTM2LjgzMi0xLjg5OC0xNC4yMDMtNy4wOS0yMS4zMTctMjEuMjYyIiBzdHlsZT0ic3Ryb2tlOm5vbmU7ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojZjlhZjAwO2ZpbGwtb3BhY2l0eToxIi8+PC9zdmc+" alt="LINUX DO"></a>
 </p>
 
-<p align="center"><b>English</b> | <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center"><b>English</b> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.ja.md">日本語</a></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/en/main-dark.png">
@@ -29,6 +29,8 @@
 ShellRS brings Xshell-style host management and tabbed terminals, a WinSCP-style dual-pane SFTP browser and SSH port forwarding together in one cross-platform app, which bastion hosts such as JumpServer can launch the way they launch Xshell and WinSCP. It is written in Rust, and its UI is built on GPUI, the GPU-accelerated UI framework of the Zed editor (through [gpui-kit](https://gpui-kit.com)). There is no Electron and no JVM.
 
 Hosts, groups, credentials and forwarding rules live in a local SQLite database. Passwords and key passphrases go only into the system keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service); the database never holds a secret. ShellRS also ships a `shellrs` command that lets AI agents such as Claude Code or Codex run commands and transfer files on your saved hosts without ever seeing a password.
+
+The interface is in English, Simplified Chinese and Japanese.
 
 ## Features
 
@@ -46,7 +48,7 @@ Hosts, groups, credentials and forwarding rules live in a local SQLite database.
 - Tabbed remote and local terminals (built on `alacritty_terminal`); full-screen programs like vim and htop work as expected.
 - Each tab shows the SSH round-trip latency live.
 - Find (smart case) and local clear; configurable font, size and line height.
-- ZMODEM: `rz` and `sz` upload and download files right in the terminal, over SSH, Telnet or a serial line; drop files on a terminal to upload them.
+- ZMODEM: `rz` and `sz` upload and download files right in the terminal, over SSH, Telnet or a serial line; drop files on a terminal to upload them. XMODEM and YMODEM from the terminal’s menu, for boot loaders such as U-Boot.
 - Drag tabs into side-by-side or stacked splits to watch a terminal and SFTP together.
 
 **Right sidebar tools**
@@ -55,8 +57,8 @@ Hosts, groups, credentials and forwarding rules live in a local SQLite database.
 - System monitor: system details, CPU (per core too), memory, network rates and disk use, refreshed every 2 seconds.
 - Network connections, processes and services: search and filter, process details, ending processes, starting, stopping and restarting systemd services, switching them on at boot, and their logs. These three and the monitor are for Linux only.
 - Docker: containers grouped by compose project, with start, stop, restart, details and logs, plus volumes, images and networks. When not root, passwordless sudo is used (for services as well).
-- Kubernetes: select a cluster from the host's kubeconfig, filter resources by namespace, inspect workloads and services, browse related pods, search container logs and copy kubectl commands. Off by default; turn it on in the settings. See the [user manual](docs/manual.md#kubernetes).
-- Command history reads `~/.bash_history` on the host, and snippets, shared by every host, can be sorted into categories; click one to type it into the terminal, or run it straight away.
+- Kubernetes: select a cluster from the host's kubeconfig, filter resources by namespace, inspect workloads and services, browse related pods, search container logs and copy kubectl commands. Off by default; turn it on in the settings. See the [user manual](https://shellrs.com/docs/right-sidebar#kubernetes).
+- Command history reads the host’s bash, zsh (oh-my-zsh included) or fish history, and snippets, shared by every host, can be sorted into categories; click one to type it into the terminal, or run it straight away.
 - tmux: the host's tmux sessions, with the one the terminal is in marked; start one, attach the terminal to one or detach it, rename and end them.
 - Files: a single remote file list beside the terminal, on an SFTP channel of the terminal's own connection, following the terminal's current folder. Browse, edit and preview, drop files in to upload, and download to your Downloads folder.
 - GPU/NPU: an AI host's NVIDIA GPUs and Huawei Ascend NPUs, laid out for eight: totals, each device's utilization, memory, temperature, power and health, and the compute processes, which you can end. Off by default; turn it on in the settings, where the other tools can be hidden too.
@@ -67,14 +69,14 @@ Hosts, groups, credentials and forwarding rules live in a local SQLite database.
 - Upload and download by dragging or by shortcut, recursively. Start new transfers while one runs; they wait in a per-tab transfer queue.
 - Resumable transfers: data goes to a `.filepart` first, dropped connections are retried after 1, 3 and 10 seconds, and after a restart ShellRS offers to resume the same transfer.
 - Delete (local items go to the Trash), rename, create, and change permissions (a 3×3 grid plus octal, optionally recursive).
-- Built-in editor: double-click a text file to edit it, ⌘S writes it back in place, after checking nobody else changed it; syntax highlighting for common formats. Images and Markdown can be previewed.
+- Built-in editor: double-click a text file to edit it, ⌘S writes it back in place, after checking nobody else changed it; syntax highlighting for common formats. Images and Markdown can be previewed. Files also open with the default app or your own editor (VS Code and the like), and a remote file is uploaded back each time you save it.
 - Each SFTP tab has its own connection and asks only for the SFTP subsystem, so no shell is needed on the server.
 
 **Opening from a bastion host**
 
 - Launched the way Xshell and WinSCP are: in the client of a bastion host such as JumpServer, set ShellRS as the SSH or SFTP client. An `ssh://` link opens a terminal, an `sftp://` link an SFTP tab.
 - Understands Xshell's `-url` and `-newtab` and WinSCP's `/sessionname=`. When ShellRS is already running, the link opens there.
-- What opens is an unsaved external connection: it stays out of the host list, keeps the link's password in memory only and goes away with its tabs. Each connection uses a single channel, so bastion hosts that allow no more still work. See the [user manual](docs/manual.md#opening-from-a-bastion-host-external-connections).
+- What opens is an unsaved external connection: it stays out of the host list, keeps the link's password in memory only and goes away with its tabs. Each connection uses a single channel, so bastion hosts that allow no more still work. See the [user manual](https://shellrs.com/docs/opening-from-a-bastion-host).
 
 **Port forwarding**
 
@@ -129,20 +131,22 @@ Download the package for your system from this fork’s [GitHub Releases](https:
 | macOS 11+ (Apple Silicon) | `ShellRS-<version>-macos-aarch64.dmg` | Signed and notarized. Open the DMG and drag ShellRS into Applications |
 | macOS 11+ (Intel) | `ShellRS-<version>-macos-x86_64.dmg` | Signed and notarized. Open the DMG and drag ShellRS into Applications |
 | Windows x64 | `ShellRS-<version>-windows-x86_64-setup.exe` | Installs per user, no administrator rights needed. The installer is not signed yet; if SmartScreen stops it, choose "More info › Run anyway" |
-| Windows x64 (portable) | `ShellRS-<version>-windows-x86_64-portable.zip` | Unzip into a folder you can write to and run `shellrs.exe`; its data stays in the `data` folder beside it. See [Windows portable](docs/manual.md#windows-portable) |
+| Windows x64 (portable) | `ShellRS-<version>-windows-x86_64-portable.zip` | Unzip into a folder you can write to and run `shellrs.exe`; its data stays in the `data` folder beside it. See [Windows portable](https://shellrs.com/docs/download-and-updates#windows-portable) |
 | Linux x64 | `ShellRS-<version>-linux-x86_64.AppImage` | `chmod +x` and run. Needs glibc 2.31 or newer (Ubuntu 20.04, Debian 11 and later) |
+| Linux ARM64 | `ShellRS-<version>-linux-aarch64.AppImage` | The same, for 64-bit ARM (aarch64) computers |
+| Linux (portable) | `ShellRS-<version>-linux-x86_64-portable.tar.gz`, `ShellRS-<version>-linux-aarch64-portable.tar.gz` | No AppImage (and no FUSE) needed: unpack and run `ShellRS/shellrs`; its data stays in the `data` folder beside it. See [Linux portable](https://shellrs.com/docs/download-and-updates#linux-portable) |
 
 Every package comes with a minisign signature (`.minisig`), and each release has a `SHA256SUMS` file.
 
-Once installed, ShellRS keeps itself up to date: it checks, downloads and verifies new versions in the background, then shows an icon in the top-right corner of the title bar; click it and choose "Restart to update", or just quit and the update is installed on the way out. Automatic updates are unavailable when ShellRS runs from inside the DMG or outside the Applications folder, on Linux when it isn't run as the AppImage, or when the Windows portable copy's folder can't be written to.
+Once installed, ShellRS keeps itself up to date: it checks, downloads and verifies new versions in the background, then shows an icon in the top-right corner of the title bar; click it and choose "Restart to update", or just quit and the update is installed on the way out. Automatic updates are unavailable when ShellRS runs from inside the DMG or outside the Applications folder, on Linux when it's neither the AppImage nor the portable copy, or when a portable copy's folder can't be written to.
 
 ## Getting started
 
-1. Click "New host…" in the title bar (⌘N, or Ctrl+N on Windows and Linux) and fill in the address, port and login. Passwords go into the system keychain.
+1. Click "New host…" in the title bar (⌘N, or Ctrl+Shift+N on Windows and Linux) and fill in the address, port and login. Passwords go into the system keychain.
 2. Double-click a host to open a terminal. On the first connection you're asked to confirm the host key.
-3. Right-click a host and choose "Open SFTP", or click "SFTP" at the right of the terminal's tab bar. Drag files between the two panes to transfer them.
-4. The three icons after "ShellRS" in the title bar switch the sidebar between hosts, port forwards and credentials.
-5. ⌘T (Ctrl+T) opens a local terminal. Drag a tab to the top, bottom, left or right edge of the tab area to split it.
+3. Right-click a host or a terminal tab and choose "Open SFTP" (in a terminal, ⌘⇧S, or Ctrl+Shift+S on Windows and Linux). Drag files between the two panes to transfer them.
+4. The three icons after "ShellRS" in the title bar switch the sidebar between hosts, port forwards and credentials; click the one showing again to hide the sidebar.
+5. ⌘T (Ctrl+Shift+T) opens a local terminal. Drag a tab to the top, bottom, left or right edge of the tab area to split it.
 
 ## For AI agents
 
@@ -156,14 +160,14 @@ shellrs download <ID> /var/log/syslog ./logs/      # download
 shellrs sync <ID> ./dist /opt/app --delete         # sync a folder, skipping unchanged files
 ```
 
-The command hands each request to the running ShellRS, which logs in with the saved settings and keychain. An unknown host or a missing password fails right away with a stable error code instead of a prompt that would hang the agent. See the [user manual](docs/manual.md#external-cli) for details.
+The command hands each request to the running ShellRS, which logs in with the saved settings and keychain. An unknown host or a missing password fails right away with a stable error code instead of a prompt that would hang the agent. See the [user manual](https://shellrs.com/docs/external-cli) for details.
 
 ## Building from source
 
-Install [rustup](https://rustup.rs). The repository's `rust-toolchain.toml` pins Rust 1.98.1, which rustup installs on the first build.
+Install [rustup](https://rustup.rs). The repository's `rust-toolchain.toml` pins Rust 1.100.1, which rustup installs on the first build.
 
 ```sh
-git clone https://github.com/since2006/shell-rs.git
+git clone https://github.com/yunis-du/shell-rs.git
 cd shell-rs
 cargo run
 ```
@@ -174,7 +178,7 @@ The first build compiles the whole GPUI stack and takes a while. See [developmen
 
 Apart from the user manual and the changelog, the documentation is in Chinese for now:
 
-- [User manual](docs/manual.md): every feature in detail, with shortcuts
+- [User manual](https://shellrs.com/docs): every feature in detail, with shortcuts (source in [docs/manual](docs/manual/))
 - [Development](docs/development.md): building, testing, the data directory
 - [Releasing](docs/release.md): packaging, signing and publishing updates
 - [Changelog](CHANGELOG.md)
@@ -183,7 +187,7 @@ Apart from the user manual and the changelog, the documentation is in Chinese fo
 
 Not implemented yet:
 
-- Directory sync, filtering, file search and a directory tree in SFTP
+- Directory sync, filtering and a directory tree in SFTP
 - Keeping the Dock layout across restarts
 - Combining a jump host chain with a proxy, and HTTPS proxies
 - Managing port forwards and credentials through the external CLI
@@ -208,7 +212,9 @@ If ShellRS is useful to you, consider [sponsoring its development on GitHub](htt
 - [GPUI](https://github.com/zed-industries/zed) (Zed) and [gpui-kit](https://gpui-kit.com): the UI framework
 - [russh](https://github.com/Eugeny/russh) and [russh-sftp](https://github.com/AspectUnk/russh-sftp): SSH and SFTP
 - [alacritty_terminal](https://crates.io/crates/alacritty_terminal) and [portable-pty](https://crates.io/crates/portable-pty): terminal emulation and local PTYs
+- [ConPTY](https://github.com/microsoft/terminal) (Windows Terminal): the console host local terminals run on in Windows, `conpty.dll` and `OpenConsole.exe` beside `shellrs.exe` (MIT)
 - [keyring](https://crates.io/crates/keyring): the system keychain
+- [Lucide](https://lucide.dev): the interface icons (ISC)
 - [Simple Icons](https://simpleicons.org): the OS logos on host badges and the Docker logo in the right sidebar (CC0)
 - [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme): the SFTP lists' color icons (MIT)
 - [Termark](https://www.termark.app/), [WinSCP](https://winscp.net) and Xshell: the interaction designs ShellRS follows

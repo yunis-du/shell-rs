@@ -1,6 +1,8 @@
 // The Kotlin interface builds and works: a core keeps a host with its
 // password in the app's keychain, makes a key credential, checks sync's
-// forms, and connects to a closed port and fails, typed as the network.
+// forms, keeps a model service of AI 助手 with its key, reads 状态's answer
+// from a host that is not Linux, and connects to a closed port and fails,
+// typed as the network.
 // `run.sh` runs it on this computer's JVM.
 import com.shellrs.core.*
 import java.nio.file.Files
@@ -86,6 +88,55 @@ fun main() = runBlocking {
         check(false) { "a bad address passed" }
     } catch (_: LoginProblem.UrlInvalid) {}
     check(core.sync().status().location == null) { "sync is on" }
+    // A setup code is told from other text, and a newer one from a bad one.
+    check(!isSyncSetupCode("https://example.com/")) { "an address passed for a setup code" }
+    check(isSyncSetupCode("shellrs-sync:U1JTQwI")) { "a setup code was not seen" }
+    try {
+        checkSyncSetupCode("shellrs-sync:U1JTQwI")
+        check(false) { "a newer setup code passed" }
+    } catch (_: SyncFailure.SetupCodeTooNew) {}
+    try {
+        core.sync().setupCode()
+        check(false) { "a setup code without sync" }
+    } catch (_: SyncFailure.NotSetUp) {}
+    try {
+        core.sync().joinWithSetupCode("not a code", "a sync password")
+        check(false) { "joined with no setup code" }
+    } catch (_: SyncFailure.BadSetupCode) {}
+
+    // The Android app's updates outside Google Play: where the manifest is, and nothing unsigned believed.
+    check(androidUpdateManifestUrl(UpdateChannel.STABLE) == "https://dl.shellrs.com/update/android/v1/stable.json") {
+        "the manifest moved"
+    }
+    try {
+        checkAndroidUpdate("{}".toByteArray(), UpdateChannel.STABLE, "0.1.0", 0.5, emptyList())
+        check(false) { "an unsigned manifest passed" }
+    } catch (_: UpdateFailure.BadManifest) {}
+
+    // AI 助手: a model service with its key in the keychain, the presets, a command's programs.
+    val provider = store.saveAiProvider(
+        null,
+        AiProviderDraft("DeepSeek", AiProtocol.OPEN_AI, "https://api.deepseek.com", listOf("deepseek-chat")),
+        "sk-test",
+    )
+    check(keychain.secrets["ai_key:$provider"] == "sk-test") { "no API key" }
+    check(aiPresetOf("https://api.deepseek.com/v1") == AiPreset.DEEP_SEEK) { "the preset is not known" }
+    check(aiPresetService(AiPreset.OPEN_AI)?.protocol == AiProtocol.OPEN_AI_RESPONSES) { "OpenAI is not on Responses" }
+    check(assistantCommandKinds("sudo systemctl restart nginx") == listOf("sudo systemctl")) { "not its programs" }
+    check(core.assistantConversation("none") == null) { "a conversation out of nowhere" }
+
+    // 状态's readings: what to ask for, and what a host that is not Linux says.
+    val reader = StatusReader()
+    reader.setDetails(true)
+    val request = reader.request(1_000uL)
+    check(request.parts == StatusParts(true, true, true, true)) { "not everything asked for" }
+    check(request.command.startsWith("sh -c '")) { "not one sh -c" }
+    check(
+        reader.read(request.parts, "@@unsupported\nDarwin\n".toByteArray(), 1_000uL) ==
+            StatusOutcome.Unsupported("Darwin")
+    ) { "a Mac read as Linux" }
+    check(reader.status().snapshot == null) { "a snapshot out of nowhere" }
+    check(loadLevel(90.0) == LoadLevel.CRITICAL) { "90% is not critical" }
 
     // Nothing listens on port 1.
     val connection = core.connect(

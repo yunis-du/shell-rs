@@ -3,8 +3,7 @@
 //!
 //! The sidebar goes with terminals: with an SFTP tab, the settings or the
 //! start page in front it is not there at all, switch included. Beside an
-//! SSH terminal it has the host's tools; beside a local terminal 项目 and
-//! 命令片段.
+//! SSH terminal it has the host's tools; beside a local terminal 项目, 文件 and 命令片段.
 //! With the center split it goes with the terminal in front last, as long
 //! as that one is on screen, and names an SSH terminal's host; it hides once
 //! no terminal shows. Whether it is open and which tool it shows are the
@@ -25,8 +24,8 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use crate::app::{
-    CenterTab, ControlContainers, ControlService, CopyCommand, EndProcess, EnterCommand,
-    RefreshConnections, RefreshDocker, RefreshGpu, RefreshHistory, RefreshProcesses,
+    CenterTab, ChooseHistoryFile, ControlContainers, ControlService, CopyCommand, EndProcess,
+    EnterCommand, RefreshConnections, RefreshDocker, RefreshGpu, RefreshHistory, RefreshProcesses,
     RefreshServices, RemoveDockerObject, ShowDockerObject, ShowProcess, ShowService, SortProcesses,
     ToggleAllGpuDevices, ToggleDockerProject, ToggleGpuDevice, ToggleMonitorDetail, ToggleTool,
     ToggleToolSidebar, ToolKind,
@@ -112,12 +111,21 @@ impl Workspace {
             return None;
         };
         let panel = self.terminals.get(&id)?.read(cx);
+        // As the host has it now, not as the tab opened: 历史命令 reads
+        // another file once one is picked, here or on another device.
+        let history_file = self
+            .store
+            .read(cx)
+            .host(panel.host_id())
+            .and_then(|host| host.history_file.clone());
         Some(ToolTerminal {
             id,
             host: panel.host_id(),
             name: panel.host().name.clone(),
             os: panel.host().os,
             shell_only: panel.shell_only(),
+            ssh: panel.host().is_ssh(),
+            history_file,
             view: panel.terminal().downgrade(),
         })
     }
@@ -134,11 +142,12 @@ impl Workspace {
     }
 
     /// The tools the switch offers for the terminal in front; none without
-    /// one. Those 侧栏功能 leaves on: beside a local terminal 项目 and
-    /// 命令片段; beside an SSH terminal those that work on the host, where an external
-    /// connection (a bastion host's link) and a serial host, which have no
-    /// channel beside the terminal, get only those that run nothing beside
-    /// it.
+    /// one. Those 侧栏功能 leaves on: beside a local terminal 命令片段, 项目
+    /// and 文件, always in that order, however the tools were dragged
+    /// there; beside an SSH terminal, in the order dragged there, those that
+    /// work on the host, where an external connection (a bastion host's
+    /// link) and a serial host, which have no channel beside the terminal,
+    /// get only those that run nothing beside it.
     pub(super) fn offered_tools(&self, cx: &App) -> Vec<ToolKind> {
         let shown = self.settings().read(cx).settings().sidebar_tools;
         match self.sidebar_target(cx) {
@@ -149,13 +158,16 @@ impl Workspace {
                 .collect(),
             Some(SidebarTarget::Remote(terminal)) => {
                 let (os, shell_only) = (terminal.os, terminal.shell_only);
-                ToolKind::ALL
+                shown
+                    .order()
                     .into_iter()
                     .filter(|tool| {
                         !tool.local_only()
                             && shown.shows(*tool)
                             && tool.works_on(os)
                             && !(shell_only && tool.runs_commands())
+                            // Not beside Telnet or a serial line.
+                            && (*tool != ToolKind::Assistant || terminal.ssh)
                     })
                     .collect()
             }
@@ -203,8 +215,7 @@ impl Workspace {
             .then(|| self.tools.read(cx).tool())
     }
 
-    /// Record the center tab in front, and bring the right sidebar in line
-    /// with it.
+    /// Record the center tab in front, and bring the sidebars in line with it.
     pub(super) fn set_active_tab(
         &mut self,
         tab: Option<CenterTab>,
@@ -225,6 +236,24 @@ impl Workspace {
         }
         self.sync_tool_sidebar(window, cx);
         self.sync_saved_terminals(cx);
+        self.sync_host_panel(cx);
+    }
+
+    /// Select the host of the center tab in front in the host tree.
+    pub(super) fn sync_host_panel(&mut self, cx: &mut Context<Self>) {
+        let host_id = self.active_host_id(cx);
+        self.host_panel
+            .update(cx, |panel, cx| panel.set_active_host(host_id, cx));
+    }
+
+    fn active_host_id(&self, cx: &App) -> Option<HostId> {
+        let id = match self.active_tab? {
+            CenterTab::Terminal(id) => self.terminals.get(&id)?.read(cx).host_id(),
+            CenterTab::Explorer(id) => self.explorers.get(&id)?.read(cx).host_id(),
+            CenterTab::Editor(id) => self.editors.get(&id)?.read(cx).host_id()?,
+            CenterTab::LocalTerminal(_) | CenterTab::Settings | CenterTab::Status => return None,
+        };
+        self.store.read(cx).saved_host(id).map(|host| host.id)
     }
 
     /// The switch's buttons: show that tool, or hide the sidebar when it is
@@ -344,7 +373,7 @@ impl Workspace {
             .update(cx, |tools, cx| tools.sort_processes(by, cx));
     }
 
-    /// 历史命令's 刷新: read the host's bash history again.
+    /// 历史命令's 刷新: read the host's command history again.
     pub(super) fn on_refresh_history(
         &mut self,
         _: &RefreshHistory,
@@ -416,6 +445,24 @@ impl Workspace {
                 window.push_notification(Notification::error(message), cx);
             }
         }
+    }
+
+    /// 历史命令's file, picked among the host's: kept by the host, so its
+    /// terminals read it from now on, and the store's change reads it here
+    /// (see `tool_terminal`).
+    pub(super) fn on_choose_history_file(
+        &mut self,
+        action: &ChooseHistoryFile,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(terminal) = self.tool_terminal(cx) else {
+            return;
+        };
+        let file = SharedString::from(action.0.clone());
+        self.store.update(cx, |store, cx| {
+            store.set_host_history_file(terminal.host, Some(file), cx)
+        });
     }
 
     /// 历史命令's 复制.
@@ -827,6 +874,8 @@ impl Workspace {
             self.tools
                 .update(cx, |tools, cx| tools.show(tool, window, cx));
         }
+        // Before the dock opens, so it never shows at the other width.
+        self.fit_right_sidebar(window, cx);
         let open = tool.is_some();
         // A terminal's 文件 is made the first time it is shown, and kept.
         // 目录跟随's check goes first: the terminal's channels open one at a
@@ -838,6 +887,9 @@ impl Workspace {
             {
                 self.check_directory_follow(terminal.id, window, cx);
                 self.ensure_file_sidebar(terminal.id, window, cx)
+            }
+            Some(SidebarTarget::Local(id)) if tool == Some(ToolKind::Files) => {
+                self.ensure_local_file_sidebar(*id, window, cx)
             }
             _ => None,
         };

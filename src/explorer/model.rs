@@ -70,6 +70,9 @@ pub struct FileEntry {
     pub kind: FileKind,
     /// What a symbolic link points to; `None` for other rows and broken links.
     pub target: Option<FileKind>,
+    /// Where a Windows shortcut points, which opening it goes to; `None`
+    /// for every other row.
+    pub target_path: Option<SharedString>,
     pub size: u64,
     /// Seconds since the Unix epoch.
     pub modified: Option<i64>,
@@ -77,6 +80,9 @@ pub struct FileEntry {
     pub permissions: Option<u32>,
     pub owner: Option<SharedString>,
     pub group: Option<SharedString>,
+    /// The numeric owner and group, `(uid, gid)`, which 属性 changes them
+    /// by; `None` on this computer and when the server leaves them out.
+    pub ids: Option<(u32, u32)>,
 }
 
 impl FileEntry {
@@ -85,11 +91,13 @@ impl FileEntry {
             name: name.to_string().into(),
             kind,
             target: None,
+            target_path: None,
             size: 0,
             modified: None,
             permissions: None,
             owner: None,
             group: None,
+            ids: None,
         }
     }
 
@@ -119,11 +127,13 @@ impl FileEntry {
             target: (kind == FileKind::Symlink)
                 .then(|| entry.target_kind().map(FileKind::from))
                 .flatten(),
+            target_path: entry.target_path().map(|path| path.to_string().into()),
             size: metadata.size(),
             modified: metadata.modified().map(i64::from),
             permissions: metadata.permissions(),
             owner: entry.owner().map(|owner| owner.to_string().into()),
             group: entry.group().map(|group| group.to_string().into()),
+            ids: entry.ids(),
         }
     }
 
@@ -137,6 +147,21 @@ impl FileEntry {
         self.kind == FileKind::Symlink
     }
 
+    /// The name of what opening the row opens: a Windows shortcut's target
+    /// (`说明.txt` for `说明.lnk`), which says how to show it; the row's own
+    /// name for every other.
+    pub fn opened_name(&self) -> &str {
+        self.target_path
+            .as_deref()
+            .and_then(|path| {
+                path.trim_end_matches(['\\', '/'])
+                    .rsplit(['\\', '/'])
+                    .next()
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.name)
+    }
+
     pub fn is_parent(&self) -> bool {
         self.name.as_ref() == ".."
     }
@@ -145,6 +170,13 @@ impl FileEntry {
     /// shown. `..` is not one.
     pub fn is_hidden(&self) -> bool {
         !self.is_parent() && self.name.starts_with('.')
+    }
+
+    /// A name that was not UTF-8 (a server's GBK one, issue #117), listed
+    /// with U+FFFD where its bytes were: it can be seen, and nothing else,
+    /// since its path would name some other item, or none.
+    pub fn is_unreadable(&self) -> bool {
+        self.name.contains(char::REPLACEMENT_CHARACTER)
     }
 
     /// The type shown in the 类型 column: the kind, or the extension for files.
@@ -272,6 +304,163 @@ pub enum FileSizeFormat {
 }
 
 impl Global for FileSizeFormat {}
+
+/// Which side of an SFTP tab shows local files and which shows remote ones.
+/// A global, set from the settings like `FileIconStyle`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SftpPaneLayout {
+    /// Local on the left, remote on the right (the default).
+    #[default]
+    LocalLeft,
+    /// Remote on the left, local on the right.
+    RemoteLeft,
+}
+
+impl Global for SftpPaneLayout {}
+
+impl SftpPaneLayout {
+    pub fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+}
+
+/// 外部编辑器 (SFTP › 打开文件): the program 用外部编辑器编辑 opens files
+/// with, and any arguments, as typed; the file goes after them. `None` until
+/// the user names one, and the command is not offered till then (issue
+/// #168). A global, set from the settings like `FileIconStyle`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalEditor {
+    pub command: Option<String>,
+}
+
+impl Global for ExternalEditor {}
+
+impl ExternalEditor {
+    pub fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().cloned().unwrap_or_default()
+    }
+
+    /// How 用外部编辑器编辑 opens a file; `None` while none is named.
+    pub fn open_with(&self) -> Option<crate::sftp::OpenWith> {
+        self.command.clone().map(crate::sftp::OpenWith::Editor)
+    }
+
+    /// Blanks around it dropped, and nothing for nothing.
+    pub fn normalized(self) -> Self {
+        Self {
+            command: self
+                .command
+                .map(|command| command.trim().to_string())
+                .filter(|command| !command.is_empty()),
+        }
+    }
+}
+
+/// This computer's folders SFTP starts from, and the one it keeps copies
+/// in. A global, set from the settings like `FileIconStyle`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalFolders {
+    /// 默认打开目录 (SFTP › 本地目录), as typed: where the local side of a
+    /// new tab opens. `None` is home.
+    pub start: Option<String>,
+    /// The folder last chosen in the download question, which the next one
+    /// starts from (see `ExplorerPanel::download_target`). `None` until the
+    /// user chooses one.
+    pub download: Option<String>,
+    /// 临时文件夹 (SFTP › 打开文件), as typed: where the copies of remote
+    /// files opened with programs here go, in a folder of ShellRS's own
+    /// inside it (issue #218). `None` is the system's temporary folder.
+    pub temporary: Option<String>,
+}
+
+impl Global for LocalFolders {}
+
+impl LocalFolders {
+    pub fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().cloned().unwrap_or_default()
+    }
+
+    /// Blanks around the typed one dropped, and nothing for nothing.
+    pub fn normalized(self) -> Self {
+        Self {
+            start: self
+                .start
+                .map(|folder| folder.trim().to_string())
+                .filter(|folder| !folder.is_empty()),
+            download: self.download.filter(|folder| !folder.is_empty()),
+            temporary: self
+                .temporary
+                .map(|folder| folder.trim().to_string())
+                .filter(|folder| !folder.is_empty()),
+        }
+    }
+}
+
+/// How tall the transfer queue is, in pixels, as the user last dragged it:
+/// one for the SFTP tabs and one for the right sidebar's 文件, which is
+/// narrower and so wants other room. `None` for the default. A global, set
+/// from the settings like `LocalFolders`; a list opened after a drag starts
+/// at it, the ones open keep theirs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueueHeights {
+    pub tab: Option<f32>,
+    pub sidebar: Option<f32>,
+}
+
+impl Global for QueueHeights {}
+
+impl QueueHeights {
+    /// As tall as a queue may be dragged.
+    pub const RANGE: std::ops::RangeInclusive<f32> = 96.0..=480.0;
+    /// How tall a queue is until it is dragged.
+    pub const DEFAULT: f32 = 180.0;
+
+    pub fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+
+    /// The height a queue opens at, in a tab or in the sidebar.
+    pub fn height(self, sidebar: bool) -> f32 {
+        let kept = if sidebar { self.sidebar } else { self.tab };
+        kept.unwrap_or(Self::DEFAULT)
+    }
+
+    /// Kept as `height`: whole pixels within the range, nothing for the
+    /// default.
+    pub fn with(mut self, sidebar: bool, height: f32) -> Self {
+        let height = height
+            .is_finite()
+            .then(|| {
+                height
+                    .round()
+                    .clamp(*Self::RANGE.start(), *Self::RANGE.end())
+            })
+            .filter(|height| *height != Self::DEFAULT);
+        if sidebar {
+            self.sidebar = height;
+        } else {
+            self.tab = height;
+        }
+        self
+    }
+
+    /// What is not a height in the range gives the default.
+    pub fn normalized(self) -> Self {
+        let height = |height: Option<f32>| {
+            height
+                .filter(|height| height.is_finite() && Self::RANGE.contains(height))
+                .map(f32::round)
+        };
+        Self {
+            tab: height(self.tab),
+            sidebar: height(self.sidebar),
+        }
+    }
+}
 
 /// 显示隐藏文件: whether the lists show dot files, for each side on its own
 /// (dot files on the server are often wanted, the local home's seldom). A
@@ -417,6 +606,39 @@ pub fn format_rights(mode: u32) -> String {
 mod tests {
     use super::*;
 
+    /// A tab's queue and the sidebar's are kept apart, in whole pixels within
+    /// the range, and the default is kept as nothing.
+    #[test]
+    fn queue_heights_keep_each_place_apart() {
+        let kept = QueueHeights::default().with(false, 279.6);
+        assert_eq!(
+            kept,
+            QueueHeights {
+                tab: Some(280.),
+                sidebar: None
+            }
+        );
+        assert_eq!(kept.height(false), 280.);
+        assert_eq!(kept.height(true), QueueHeights::DEFAULT);
+        let kept = kept.with(true, 900.);
+        assert_eq!(kept.sidebar, Some(480.));
+        assert_eq!(kept.with(false, QueueHeights::DEFAULT).tab, None);
+        assert_eq!(kept.with(false, f32::NAN).tab, None);
+        // From a file edited by hand: what is not in range is the default.
+        let read = QueueHeights {
+            tab: Some(20.),
+            sidebar: Some(240.4),
+        }
+        .normalized();
+        assert_eq!(
+            read,
+            QueueHeights {
+                tab: None,
+                sidebar: Some(240.)
+            }
+        );
+    }
+
     #[test]
     fn format_size_units() {
         assert_eq!(format_size(0), "0 B");
@@ -544,5 +766,21 @@ mod tests {
         };
         assert!(link.is_dir() && link.is_link());
         assert!(!FileEntry::new("broken", FileKind::Symlink).is_dir());
+    }
+
+    #[test]
+    fn a_shortcut_opens_as_what_it_points_to() {
+        let shortcut = |target: &str| FileEntry {
+            target: Some(FileKind::File),
+            target_path: Some(target.to_string().into()),
+            ..FileEntry::new("照片 - 快捷方式.lnk", FileKind::Symlink)
+        };
+        assert_eq!(shortcut(r"D:\相册\海边.JPG").opened_name(), "海边.JPG");
+        assert_eq!(
+            shortcut(r"\\nas\share\README.md").opened_name(),
+            "README.md"
+        );
+        assert_eq!(shortcut(r"E:\").opened_name(), "E:");
+        assert_eq!(FileEntry::dir("logs").opened_name(), "logs");
     }
 }

@@ -3,7 +3,8 @@
 //! again.
 //!
 //! A file is read before any editor tab or preview exists: one that cannot
-//! be shown (too large, binary, not UTF-8) is explained here and never
+//! be shown (too large, binary, an encoding that cannot be told) is
+//! explained here and never
 //! flashes a tab.
 
 use super::preview::{IMAGE_LIMIT, Preview, PreviewContent, PreviewKind, open_preview_dialog};
@@ -12,8 +13,8 @@ use crate::app::{ExplorerAction, ExplorerCommand, ExplorerDispatch as _};
 use crate::host::ConnectionState;
 use crate::i18n::t;
 use crate::sftp::{
-    EDIT_LIMIT, FileBytes, FileStamp, ReadFailure, RemotePath, SaveFailure, SftpCommand, TextFile,
-    read_local_bytes, read_local_text,
+    EDIT_LIMIT, FileBytes, FileStamp, OpenWith, ReadFailure, RemotePath, SaveFailure, SftpCommand,
+    TextFile, read_local_bytes, read_local_text,
 };
 use futures::channel::oneshot;
 use gpui_kit::component::{WindowExt as _, dialog::DialogButtonProps, notification::Notification};
@@ -66,13 +67,17 @@ pub(super) enum PendingFile {
     Read(oneshot::Sender<Result<TextFile, ReadFailure>>),
     Bytes(oneshot::Sender<Result<FileBytes, ReadFailure>>),
     Write(oneshot::Sender<Result<FileStamp, SaveFailure>>),
+    Fetch(oneshot::Sender<Result<FileStamp, ReadFailure>>),
 }
 
-/// Why a file is read: for the editor, or for a preview of its kind.
+/// Why a file is read: for the editor, for a preview of its kind, or for
+/// the editor unless it cannot take the file, which then opens with this
+/// computer's default program (`Open` on a file).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Opening {
     Edit,
     Preview(PreviewKind),
+    Open,
 }
 
 /// A file as read for an `Opening`: text, or an image's bytes.
@@ -93,7 +98,7 @@ impl ExplorerPanel {
                 if entry.is_dir() || entry.is_parent() {
                     return None;
                 }
-                pane.child_path_of(&entry.name)
+                pane.open_path_of(&entry)
             }
         };
         Some(if remote {
@@ -133,7 +138,7 @@ impl ExplorerPanel {
             Opening::Preview(PreviewKind::Image(_)) => self
                 .read_bytes(&location, IMAGE_LIMIT, window, cx)
                 .map(|read| cx.spawn(async move |_, _| read.await.map(Opened::Bytes))),
-            Opening::Edit | Opening::Preview(PreviewKind::Markdown) => self
+            Opening::Edit | Opening::Open | Opening::Preview(PreviewKind::Markdown) => self
                 .read_file(&location, window, cx)
                 .map(|read| cx.spawn(async move |_, _| read.await.map(Opened::Text))),
         };
@@ -154,13 +159,18 @@ impl ExplorerPanel {
                     .clone()
                     .update(cx, |pane, cx| pane.finish_opening(cx));
                 match (opening, result) {
-                    (Opening::Edit, Ok(Opened::Text(file))) => cx.emit(
+                    (Opening::Edit | Opening::Open, Ok(Opened::Text(file))) => cx.emit(
                         ExplorerPanelEvent::EditFile(this.id(), location, Rc::new(file)),
                     ),
                     (Opening::Preview(kind), Ok(opened)) => {
                         this.show_preview(&location, kind, opened, window, cx)
                     }
-                    (Opening::Edit, Ok(Opened::Bytes(_))) => {}
+                    (Opening::Edit | Opening::Open, Ok(Opened::Bytes(_))) => {}
+                    (Opening::Open, Err(failure))
+                        if this.opens_outside_instead(&location, &failure) =>
+                    {
+                        this.open_outside(location, OpenWith::Default, window, cx)
+                    }
                     (_, Err(failure)) => this.refuse_open(&location, opening, failure, window, cx),
                 }
             });
@@ -272,6 +282,61 @@ impl ExplorerPanel {
         }))
     }
 
+    /// Copy a remote file to `local` on this computer, for a program here.
+    /// `None` when the remote side is not connected, which this tab has
+    /// already said.
+    pub(super) fn fetch_remote_file(
+        &mut self,
+        path: RemotePath,
+        local: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<FileStamp, ReadFailure>>> {
+        if !self.reachable(window, cx) {
+            return None;
+        }
+        let (sender, receiver) = oneshot::channel();
+        let request_id = self.next_file_request(PendingFile::Fetch(sender));
+        self.send(SftpCommand::FetchFile {
+            request_id,
+            path,
+            local,
+        });
+        Some(cx.spawn(async move |_, _| {
+            receiver.await.unwrap_or_else(|_| {
+                Err(ReadFailure::Failed(
+                    t!("explorer.file.connection_lost").into(),
+                ))
+            })
+        }))
+    }
+
+    /// Write the copy at `local` over a remote file in place, as a save in
+    /// the editor writes; the caller has made sure the tab is connected.
+    pub(super) fn write_remote_from(
+        &mut self,
+        path: RemotePath,
+        local: PathBuf,
+        expected: Option<FileStamp>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<FileStamp, SaveFailure>> {
+        let (sender, receiver) = oneshot::channel();
+        let request_id = self.next_file_request(PendingFile::Write(sender));
+        self.send(SftpCommand::WriteFileFrom {
+            request_id,
+            path,
+            local,
+            expected,
+        });
+        cx.spawn(async move |_, _| {
+            receiver.await.unwrap_or_else(|_| {
+                Err(SaveFailure::Interrupted(
+                    t!("explorer.file.connection_lost").into(),
+                ))
+            })
+        })
+    }
+
     /// Re-read a pane that shows the directory `location` is in, so its
     /// size and time follow a save.
     pub fn reload_if_showing(
@@ -307,9 +372,15 @@ impl ExplorerPanel {
         }
     }
 
+    pub(super) fn finish_file_fetch(&mut self, id: u64, result: Result<FileStamp, ReadFailure>) {
+        if let Some(PendingFile::Fetch(sender)) = self.files.remove(&id) {
+            let _ = sender.send(result);
+        }
+    }
+
     /// The remote side is connected; otherwise say why and offer to
     /// reconnect.
-    fn reachable(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn reachable(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match self.connection_state() {
             ConnectionState::Connected => true,
             ConnectionState::Disconnected => {
@@ -323,7 +394,7 @@ impl ExplorerPanel {
         }
     }
 
-    fn next_file_request(&mut self, pending: PendingFile) -> u64 {
+    pub(super) fn next_file_request(&mut self, pending: PendingFile) -> u64 {
         self.next_operation += 1;
         self.files.insert(self.next_operation, pending);
         self.next_operation
@@ -377,19 +448,19 @@ impl ExplorerPanel {
         );
     }
 
-    /// 下载… for a remote file, into the local pane's directory.
+    /// 下载… for a remote file, starting from where downloads go.
     fn download_action(&self, location: &FileLocation, cx: &App) -> Option<ExplorerCommand> {
         match location {
             FileLocation::Remote(path) => Some(ExplorerCommand::DownloadPaths {
                 paths: vec![path.to_string()],
-                target: self.local().read(cx).path(),
+                target: self.download_target(cx),
             }),
             FileLocation::Local(_) => None,
         }
     }
 
-    /// Why a file was not opened. Too large, binary or not UTF-8 is a
-    /// decision to make (a remote file can still be downloaded); anything
+    /// Why a file was not opened. Too large, binary or an encoding that
+    /// cannot be told is a decision to make (a remote file can still be downloaded); anything
     /// else is an error.
     fn refuse_open(
         &mut self,
@@ -400,9 +471,11 @@ impl ExplorerPanel {
         cx: &mut Context<Self>,
     ) {
         let name = location.name();
-        let editing = opening == Opening::Edit;
+        let editing = matches!(opening, Opening::Edit | Opening::Open);
         let (title, limit) = match opening {
-            Opening::Edit => (t!("explorer.file.edit_refused", name = name), EDIT_LIMIT),
+            Opening::Edit | Opening::Open => {
+                (t!("explorer.file.edit_refused", name = name), EDIT_LIMIT)
+            }
             Opening::Preview(PreviewKind::Image(_)) => (
                 t!("explorer.file.preview_refused", name = name),
                 IMAGE_LIMIT,

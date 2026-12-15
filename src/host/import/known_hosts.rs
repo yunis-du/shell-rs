@@ -34,10 +34,13 @@ pub fn parse(text: &str) -> ImportScan {
         if seen.insert((address.to_lowercase(), port)) {
             scan.candidates.push(ImportCandidate {
                 name: address.clone(),
+                group: String::new(),
+                protocol: crate::host::ProtocolKind::Ssh,
                 address,
                 port,
                 user: DEFAULT_USER.to_string(),
                 identity: None,
+                proxy_command: None,
             });
         }
     }

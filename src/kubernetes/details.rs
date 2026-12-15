@@ -2,13 +2,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, IndexPath, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
     input::{Editor, EditorState, Input, InputEvent, InputState},
-    menu::ContextMenuExt as _,
     notification::Notification,
     scroll::ScrollableElement as _,
     select::{Select, SelectEvent, SelectState},
@@ -1941,7 +1941,7 @@ impl KubernetesDetails {
         let share = |used: Option<f64>, total: Option<f64>| {
             used.zip(total)
                 .filter(|(_, total)| *total > 0.)
-                .map(|(used, total)| (used / total * 100.) as f32)
+                .map(|(used, total)| used / total * 100.)
         };
         let cpu_percent = share(usage.cpu, usage.cpu_total);
         let memory_percent = share(
@@ -2097,7 +2097,7 @@ impl KubernetesDetails {
                             .child(meter(
                                 "k8s-disk-usage",
                                 t!("k8s.node_filesystem"),
-                                Some(disk.used as f32 / disk.total as f32 * 100.),
+                                Some(disk.used as f64 / disk.total as f64 * 100.),
                                 cx,
                             ))
                             .child(amount("k8s-disk-amount", disk.used, disk.total, cx)),
@@ -2460,11 +2460,19 @@ impl Render for KubernetesDetails {
         };
         let resource = format!("{} · {name} · {}", self.resource.kind.label(), self.context);
         let full_scope = resource.clone();
+        let save = self.dispatch.clone();
         v_flex()
             .id("k8s-details")
             .test_support()
+            // The YAML's keys are bound here, in the dialog; the workspace
+            // that carries the command out is not on its path, so the
+            // command goes on to the panel, as its buttons send theirs.
             .when(self.editing, |body| {
-                body.key_context(super::YAML_KEY_CONTEXT)
+                body.key_context(super::YAML_KEY_CONTEXT).on_action(
+                    move |action: &KubernetesAction, window, cx| {
+                        defer_dispatch(&save, action, window, cx)
+                    },
+                )
             })
             .gap_3()
             .min_w_0()

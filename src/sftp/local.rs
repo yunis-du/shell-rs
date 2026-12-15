@@ -2,10 +2,12 @@
 //! places, the trash, and the editor's local files. Its failures are worded
 //! here, as the local pane shows them.
 
+use super::shortcut::Shortcuts;
 use super::{
-    DirectoryEntry, DirectoryListing, FileBytes, FileStamp, PermissionEdit, ReadFailure,
-    SaveFailure, TextFile, local_metadata,
+    DirectoryEntry, DirectoryListing, EntryKind, FileBytes, FileMetadata, FileStamp,
+    PermissionEdit, ReadFailure, SaveFailure, TextFile, local_metadata,
 };
+use super::{OpenFailure, OpenWith};
 use crate::i18n::t;
 use anyhow::{Result, bail};
 use gpui_kit::SharedString;
@@ -56,7 +58,11 @@ impl Place {
 /// Local I/O is blocking and must be called on a background executor.
 pub trait LocalDirectoryProvider: Send + Sync + 'static {
     fn home(&self) -> PathBuf;
+    /// The folder at `path`, or the one a Windows shortcut there points to.
+    /// A shortcut in it is listed as a link, with where it points.
     fn list(&self, path: &Path) -> Result<DirectoryListing>;
+    /// Whether a folder is at `path`, without listing it.
+    fn is_dir(&self, path: &Path) -> bool;
     /// Well-known folders for the 目录列表 select, home first, then the
     /// drives on Windows. Read again with each listing, on the same
     /// background executor, so a drive plugged in since shows up.
@@ -73,6 +79,9 @@ pub trait LocalDirectoryProvider: Send + Sync + 'static {
     /// Rename without replacing an existing item.
     fn rename(&self, from: &Path, to: &Path) -> Result<()>;
     fn create_dir(&self, path: &Path) -> Result<()>;
+    /// Create a folder and the ones missing above it, as `mkdir -p`; done
+    /// already when it is there.
+    fn create_dir_all(&self, path: &Path) -> Result<()>;
     /// Create an empty file; fails if the name exists.
     fn create_file(&self, path: &Path) -> Result<()>;
     /// Apply `edit` to each path (and, when `recursive`, everything under the
@@ -84,19 +93,30 @@ pub trait LocalDirectoryProvider: Send + Sync + 'static {
         recursive: bool,
         add_x_to_dirs: bool,
     ) -> Result<()>;
-    /// The bytes of a file to edit, following links, and its stamp. A
-    /// directory or a file larger than `limit` fails with a `ReadFailure`
-    /// before anything is read.
+    /// The bytes of a file to edit, following links and Windows shortcuts,
+    /// and its stamp. A directory or a file larger than `limit` fails with
+    /// a `ReadFailure` before anything is read.
     fn read_file(&self, path: &Path, limit: u64) -> Result<(Vec<u8>, FileStamp)>;
-    /// Write `bytes` over a file in place, following links and keeping its
-    /// permissions; created when missing. With `expected`, the file must
-    /// still match it, or this fails with `SaveFailure::Changed`.
+    /// Write `bytes` over a file in place, following links and Windows
+    /// shortcuts and keeping its permissions; created when missing. With
+    /// `expected`, the file must still match it, or this fails with
+    /// `SaveFailure::Changed`.
     fn write_file(
         &self,
         path: &Path,
         bytes: &[u8],
         expected: Option<FileStamp>,
     ) -> Result<FileStamp>;
+    /// Open `path` with a program here: the system's for its kind, or the
+    /// one the settings name ([`super::open_with`]). Returns once the
+    /// program has it, not when it ends. Blocking.
+    fn open_with(&self, path: &Path, with: &OpenWith) -> Result<(), OpenFailure>;
+    /// Where this run keeps its copies of remote files opened with a program
+    /// here: a folder of its own, of this data directory alone, in
+    /// `temporary` (临时文件夹) or else the system's temporary folder;
+    /// emptied of what an earlier run left the first time it is asked for.
+    /// Blocking.
+    fn external_copies(&self, temporary: Option<&Path>) -> PathBuf;
 }
 pub type SharedLocalDirectoryProvider = std::sync::Arc<dyn LocalDirectoryProvider>;
 
@@ -155,7 +175,14 @@ impl LocalDirectoryProvider for SystemLocalDirectoryProvider {
         .chain(drives())
         .collect()
     }
+    fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
     fn list(&self, path: &Path) -> Result<DirectoryListing> {
+        // A Windows shortcut to a folder leads into the folder, as in
+        // Explorer; the pane then shows where it is.
+        let shortcuts = Shortcuts::default();
+        let path = shortcuts.follow(path, true);
         // std's canonical form on Windows is `\\?\C:\Users`; the pane shows
         // and bookmarks the `C:\Users` people type, wherever that means the
         // same.
@@ -168,14 +195,35 @@ impl LocalDirectoryProvider for SystemLocalDirectoryProvider {
                 .into_string()
                 .map_err(|_| anyhow::anyhow!(t!("sftp.error.file_name_not_utf8")))?;
             let metadata = std::fs::symlink_metadata(entry.path())?;
-            let mut row = DirectoryEntry::new(name, local_metadata(&metadata));
-            if metadata.is_symlink() {
-                row = row.with_target_kind(
+            let row = if metadata.is_symlink() {
+                DirectoryEntry::new(name, local_metadata(&metadata)).with_target_kind(
                     std::fs::metadata(entry.path())
                         .ok()
                         .map(|target| local_metadata(&target).kind()),
+                )
+            } else if let Some(target) = metadata
+                .is_file()
+                .then(|| shortcuts.target(&entry.path()))
+                .flatten()
+            {
+                // A shortcut is listed as the link it is to the user.
+                let own = local_metadata(&metadata);
+                let link = FileMetadata::new(
+                    EntryKind::Symlink,
+                    own.size(),
+                    own.modified(),
+                    own.permissions(),
                 );
-            }
+                DirectoryEntry::new(name, link)
+                    .with_target_kind(Some(if target.is_dir {
+                        EntryKind::Directory
+                    } else {
+                        EntryKind::File
+                    }))
+                    .with_target_path(target.path.to_str().map(str::to_owned))
+            } else {
+                DirectoryEntry::new(name, local_metadata(&metadata))
+            };
             entries.push(row);
         }
         Ok(DirectoryListing::new(
@@ -211,6 +259,9 @@ impl LocalDirectoryProvider for SystemLocalDirectoryProvider {
     }
     fn create_dir(&self, path: &Path) -> Result<()> {
         std::fs::create_dir(path).map_err(|error| describe_io(error, path))
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<()> {
+        std::fs::create_dir_all(path).map_err(|error| describe_io(error, path))
     }
     fn create_file(&self, path: &Path) -> Result<()> {
         std::fs::OpenOptions::new()
@@ -259,6 +310,8 @@ impl LocalDirectoryProvider for SystemLocalDirectoryProvider {
         bail!(t!("sftp.error.permissions_unsupported"))
     }
     fn read_file(&self, path: &Path, limit: u64) -> Result<(Vec<u8>, FileStamp)> {
+        // Through a Windows shortcut to a file, as through a link.
+        let path = &Shortcuts::default().follow(path, false);
         let metadata = std::fs::metadata(path).map_err(|error| describe_io(error, path))?;
         if !metadata.is_file() {
             return Err(ReadFailure::NotFile.into());
@@ -276,6 +329,7 @@ impl LocalDirectoryProvider for SystemLocalDirectoryProvider {
         expected: Option<FileStamp>,
     ) -> Result<FileStamp> {
         use std::io::Write as _;
+        let path = &Shortcuts::default().follow(path, false);
         if let Some(expected) = expected {
             let now = std::fs::metadata(path).ok().map(|m| FileStamp::local(&m));
             if now != Some(expected) {
@@ -295,6 +349,59 @@ impl LocalDirectoryProvider for SystemLocalDirectoryProvider {
         let metadata = std::fs::metadata(path).map_err(|error| describe_io(error, path))?;
         Ok(FileStamp::local(&metadata))
     }
+    fn open_with(&self, path: &Path, with: &OpenWith) -> Result<(), OpenFailure> {
+        super::open_with(path, with)
+    }
+    fn external_copies(&self, temporary: Option<&Path>) -> PathBuf {
+        let temp = temporary.map_or_else(std::env::temp_dir, Path::to_path_buf);
+        cleared_once(external_copies_in(&temp, &crate::app::data_dir()))
+    }
+}
+
+/// `folder`, emptied the first time this run asks for it. One ShellRS runs
+/// per data directory: whatever is there then an earlier run left, having
+/// quit before it could clear it; after, it is this run's. Only ShellRS's
+/// own folder is emptied, never the 临时文件夹 the user named.
+fn cleared_once(folder: PathBuf) -> PathBuf {
+    static CLEARED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut cleared = CLEARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cleared.insert(folder.clone()) {
+        let _ = std::fs::remove_dir_all(&folder);
+        let _ = private_dir(&folder);
+    }
+    folder
+}
+
+/// The folder in `temp` (the system's temporary folder or 临时文件夹) for
+/// the copies of the ShellRS whose data directory is `data`: its own, so two
+/// of them with different data directories keep apart, and the same each
+/// run, so a run clears what the last one left.
+fn external_copies_in(temp: &Path, data: &Path) -> PathBuf {
+    // FNV-1a: the same in every version, unlike std's hasher.
+    let hash = data
+        .to_string_lossy()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    temp.join(format!("ShellRS-open-{hash:016x}"))
+}
+
+/// Create `path` and the folders above it, `path` readable by this user
+/// alone where the system has such modes: the copies are of files on
+/// servers.
+pub fn private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(path)
 }
 
 fn display_name(path: &Path) -> String {
@@ -358,6 +465,61 @@ fn read_failure(error: anyhow::Error) -> ReadFailure {
 mod tests {
     use super::*;
 
+    #[test]
+    fn each_data_directory_has_its_own_folder_of_copies_the_same_each_run() {
+        let temp = Path::new("/tmp");
+        let one = external_copies_in(
+            temp,
+            Path::new("/Users/me/Library/Application Support/ShellRS"),
+        );
+        let again = external_copies_in(
+            temp,
+            Path::new("/Users/me/Library/Application Support/ShellRS"),
+        );
+        let other = external_copies_in(temp, Path::new("/Volumes/USB/ShellRS/data"));
+        assert_eq!(one, again);
+        assert_ne!(one, other);
+        assert!(one.starts_with(temp));
+        // Pinned: a later version clears what an earlier one left.
+        assert_eq!(
+            external_copies_in(temp, Path::new("/data")),
+            temp.join("ShellRS-open-2e61291ce2d9239e")
+        );
+    }
+
+    #[test]
+    fn a_folder_of_copies_is_emptied_once_a_run_and_the_one_around_it_never() {
+        let temporary = tempfile::tempdir().unwrap();
+        let theirs = temporary.path().join("notes.txt");
+        std::fs::write(&theirs, "mine").unwrap();
+        let folder = external_copies_in(temporary.path(), Path::new("/data"));
+        let left = folder.join("left").join("a.conf");
+        private_dir(left.parent().unwrap()).unwrap();
+        std::fs::write(&left, "an earlier run's").unwrap();
+
+        assert_eq!(cleared_once(folder.clone()), folder);
+        assert!(folder.is_dir());
+        assert!(!left.exists());
+        assert!(theirs.exists());
+        // This run's copies stay.
+        let copy = folder.join("now").join("a.conf");
+        private_dir(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, "this run's").unwrap();
+        cleared_once(folder);
+        assert!(copy.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_of_copies_is_this_users_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("copies").join("one");
+        private_dir(&folder).unwrap();
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
     /// Drives are titled as WinSCP does: the letter, then what kind it is.
     #[test]
     fn drives_are_titled_by_letter_and_kind() {
@@ -406,6 +568,61 @@ mod tests {
         );
     }
 
+    /// Explorer's shortcuts open what they point to (issue #144).
+    #[cfg(windows)]
+    #[test]
+    fn local_listing_takes_shortcuts_for_links_to_what_they_point_to() {
+        use super::super::shortcut::make_shortcut;
+        fn canonical(path: &Path) -> PathBuf {
+            std::fs::canonicalize(path).unwrap()
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("项目");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("说明.txt"), "旧").unwrap();
+        make_shortcut(&temp.path().join("项目.lnk"), &folder);
+        make_shortcut(&temp.path().join("说明.lnk"), &folder.join("说明.txt"));
+        let provider = SystemLocalDirectoryProvider;
+        let row = |name: &str| {
+            provider
+                .list(temp.path())
+                .unwrap()
+                .entries()
+                .iter()
+                .find(|entry| entry.name() == name)
+                .cloned()
+                .unwrap()
+        };
+
+        let to_folder = row("项目.lnk");
+        assert_eq!(to_folder.metadata().kind(), EntryKind::Symlink);
+        assert_eq!(to_folder.target_kind(), Some(EntryKind::Directory));
+        assert_eq!(
+            canonical(Path::new(to_folder.target_path().unwrap())),
+            canonical(&folder)
+        );
+        assert_eq!(row("说明.lnk").target_kind(), Some(EntryKind::File));
+        assert_eq!(row("项目").metadata().kind(), EntryKind::Directory);
+        assert_eq!(row("项目").target_path(), None);
+
+        // Into the folder a shortcut points to, which the pane then shows.
+        let inside = provider.list(&temp.path().join("项目.lnk")).unwrap();
+        assert_eq!(canonical(Path::new(inside.path())), canonical(&folder));
+        let names: Vec<_> = inside.entries().iter().map(|entry| entry.name()).collect();
+        assert_eq!(names, ["说明.txt"]);
+
+        // A shortcut to a file is edited through, as a link is.
+        let through = temp.path().join("说明.lnk");
+        let file = read_local_text(&provider, &through).unwrap();
+        assert_eq!(file.text(), "旧");
+        write_local_text(&provider, &through, "新".as_bytes(), Some(file.stamp())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(folder.join("说明.txt")).unwrap(),
+            "新"
+        );
+        assert_eq!(row("说明.lnk").target_kind(), Some(EntryKind::File));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn local_listing_rejects_unrepresentable_names() {
@@ -438,7 +655,7 @@ mod tests {
         let stamp = write_local_text(
             &provider,
             &link,
-            &file.format().encode("new\n"),
+            &file.format().encode("new\n").unwrap(),
             Some(file.stamp()),
         )
         .unwrap();

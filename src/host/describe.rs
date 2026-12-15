@@ -10,7 +10,7 @@ use gpui_kit::SharedString;
 use crate::i18n::t;
 
 use super::{
-    Change, Credential, CredentialDraftError, CredentialKind, Failure, FlowControl,
+    Change, Charset, Credential, CredentialDraftError, CredentialKind, Failure, FlowControl,
     ForwardDraftError, ForwardKind, ForwardRule, HostDraftError, KeyFileError, OpenError, Parity,
     PastedKeyError, ProtocolKind, SecretError, SnippetDraftError, secrets::SecretRef,
 };
@@ -25,7 +25,7 @@ impl KindLabel for CredentialKind {
         match self {
             CredentialKind::Password => t!("host.credential_kind.password"),
             CredentialKind::Key => t!("host.credential_kind.key"),
-            CredentialKind::Agent => "SSH Agent".into(),
+            CredentialKind::Agent => t!("host.credential_kind.agent"),
         }
     }
 }
@@ -60,6 +60,19 @@ impl KindLabel for Parity {
     }
 }
 
+/// 编码格式's choices: the encoding, and whose writing it is.
+impl KindLabel for Charset {
+    fn label(&self) -> SharedString {
+        match self {
+            Charset::Utf8 => t!("host.charset.utf8"),
+            Charset::Gbk => t!("host.charset.gbk"),
+            Charset::Big5 => t!("host.charset.big5"),
+            Charset::ShiftJis => t!("host.charset.shift_jis"),
+            Charset::EucJp => t!("host.charset.euc_jp"),
+        }
+    }
+}
+
 impl KindLabel for FlowControl {
     fn label(&self) -> SharedString {
         match self {
@@ -86,6 +99,8 @@ impl ErrorMessage for HostDraftError {
             HostDraftError::DeletedJumpHost => t!("host.draft.deleted_jump_host"),
             HostDraftError::ProxyAddress => t!("host.draft.proxy_address"),
             HostDraftError::ProxyPort => t!("host.draft.proxy_port"),
+            HostDraftError::ProxyCommand => t!("host.draft.proxy_command"),
+            HostDraftError::ProxyCommandNeedsSsh => t!("host.draft.proxy_command_needs_ssh"),
         }
     }
 }
@@ -209,6 +224,10 @@ fn not_saved(change: Change, error: &str) -> SharedString {
         Change::HostOs => t!("host.store.not_saved.host_os", error = error),
         Change::SidebarTool => t!("host.store.not_saved.sidebar_tool", error = error),
         Change::DirectoryFollow => t!("host.store.not_saved.directory_follow", error = error),
+        Change::SyncBrowsing => t!("host.store.not_saved.sync_browsing", error = error),
+        Change::StatusShown => t!("host.store.not_saved.status_shown", error = error),
+        Change::HistoryFile => t!("host.store.not_saved.history_file", error = error),
+        Change::LegacyServer => t!("host.store.not_saved.legacy_server", error = error),
         Change::NewSnippet => t!("host.store.not_saved.new_snippet", error = error),
         Change::SaveSnippet => t!("host.store.not_saved.save_snippet", error = error),
         Change::DeleteSnippet => t!("host.store.not_saved.delete_snippet", error = error),
@@ -223,6 +242,9 @@ fn not_saved(change: Change, error: &str) -> SharedString {
             error = error
         ),
         Change::MoveSnippetNode => t!("host.store.not_saved.move_snippet_node", error = error),
+        Change::NewAiProvider => t!("host.store.not_saved.new_ai_provider", error = error),
+        Change::SaveAiProvider => t!("host.store.not_saved.save_ai_provider", error = error),
+        Change::DeleteAiProvider => t!("host.store.not_saved.delete_ai_provider", error = error),
         Change::NewTerminalGroup => {
             t!("host.store.not_saved.new_terminal_group", error = error)
         }
@@ -278,6 +300,22 @@ fn secret_failure(secret: &SecretRef, writing: bool) -> fn(&str) -> SharedString
         }
         (SecretRef::Proxy { .. }, false) => {
             |error| t!("host.store.secret.proxy_delete", error = error)
+        }
+        (SecretRef::Totp { .. }, true) => |error| t!("host.store.secret.totp_write", error = error),
+        (SecretRef::Totp { .. }, false) => {
+            |error| t!("host.store.secret.totp_delete", error = error)
+        }
+        (SecretRef::LoginRule { .. }, true) => {
+            |error| t!("host.store.secret.login_rule_write", error = error)
+        }
+        (SecretRef::LoginRule { .. }, false) => {
+            |error| t!("host.store.secret.login_rule_delete", error = error)
+        }
+        (SecretRef::AiKey { .. }, true) => {
+            |error| t!("host.store.secret.ai_key_write", error = error)
+        }
+        (SecretRef::AiKey { .. }, false) => {
+            |error| t!("host.store.secret.ai_key_delete", error = error)
         }
         // Kept in memory, which does not fail.
         (SecretRef::Temporary { .. }, _) => {

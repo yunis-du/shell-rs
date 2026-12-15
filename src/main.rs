@@ -38,6 +38,9 @@ fn main() {
                 .ok();
         }
     });
+    // macOS: a folder opened with ShellRS, from Finder or the Dock icon,
+    // gets a local terminal there (issue #146). Told before the window is.
+    app.on_open_urls(shellrs::app::note_opened_urls);
     app.run(|cx| {
         // Read before anything is built: the settings choose the language
         // every text is in, and 应用 › 窗口 where the window opens.
@@ -62,8 +65,12 @@ fn main() {
         cx.activate(true);
 
         let saved = shellrs::workspace::WindowState::load(&shellrs::app::window_state_path());
-        let options =
-            shellrs::workspace::window_options(saved.as_ref(), settings.settings().window, cx);
+        let options = shellrs::workspace::window_options(
+            saved.as_ref(),
+            settings.settings().window,
+            settings.settings().interface,
+            cx,
+        );
         cx.spawn(async move |cx| {
             let window = cx
                 .open_window(options, |window, cx| {
@@ -71,7 +78,11 @@ fn main() {
                     window.set_window_title("ShellRS");
                     #[cfg(windows)]
                     shellrs::app::listen_for_tray(window, cx);
-                    shellrs::app::hide_when_closed(window, cx);
+                    shellrs::app::hide_when_closed(
+                        window,
+                        cx,
+                        shellrs::workspace::keep_window_place,
+                    );
                     // Drawn by the processor (a virtual machine without 3D),
                     // ShellRS draws fewer frames.
                     shellrs::app::note_renderer(window, cx);

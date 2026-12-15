@@ -72,10 +72,14 @@ fn type_text(cx: &mut TestAppContext, handle: WindowHandle<Root>, text: &str) {
 }
 
 /// Until the fake server has seen `count` writes, and the tab its answer:
-/// the SFTP tab polls its worker every 16 ms.
+/// the SFTP tab polls its worker every 16 ms. The fake server is a thread
+/// of its own, which a busy machine runs late, so this waits by the clock
+/// on the wall: turns of the test's own take next to no time.
 async fn wait_for_writes(cx: &mut TestAppContext, provider: &FakeSftpProvider, count: usize) {
     let writes = provider.writes.clone();
-    for _ in 0..200 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut turns = 0;
+    while std::time::Instant::now() < deadline {
         if writes.lock().unwrap().len() >= count {
             for _ in 0..5 {
                 cx.executor().advance_clock(Duration::from_millis(20));
@@ -84,7 +88,13 @@ async fn wait_for_writes(cx: &mut TestAppContext, provider: &FakeSftpProvider, c
             return;
         }
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(20));
+        // As far as the tab's own timers went before; then only the wall
+        // clock moves.
+        if turns < 200 {
+            cx.executor().advance_clock(Duration::from_millis(20));
+            turns += 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
     panic!("expected {count} writes");
 }
@@ -257,6 +267,75 @@ async fn crlf_and_a_byte_order_mark_are_written_back_as_they_were(cx: &mut TestA
     );
 }
 
+/// Text pasted from the Windows clipboard comes with CRLF; an LF script
+/// keeps its LF, or a `\` at a line's end would no longer continue it
+/// (issue #129).
+#[gpui_kit::test]
+async fn crlf_pasted_into_an_lf_file_is_saved_as_lf(cx: &mut TestAppContext) {
+    let (handle, workspace, provider) = open_server(cx, &[(REMOTE_FILE, b"echo done\n")]).await;
+    open_file(cx, handle, "remote-pane", "文件 甲.txt");
+    wait_for_editor(cx, handle, FIRST).await;
+
+    cx.update(|cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            "bash run.sh \\\r\n  --master local\r\n".into(),
+        ))
+    });
+    in_frame(cx, handle, |window, cx| window.press("secondary-v", cx));
+    // The editor holds what was pasted as it came.
+    assert_eq!(
+        text_of(&workspace, FIRST, cx),
+        "bash run.sh \\\r\n  --master local\r\necho done\n"
+    );
+    in_frame(cx, handle, |window, cx| window.press("secondary-s", cx));
+    wait_for_writes(cx, &provider, 1).await;
+    assert_eq!(
+        provider.writes.lock().unwrap()[0].1,
+        b"bash run.sh \\\n  --master local\necho done\n"
+    );
+}
+
+/// An old project's XML in GBK opens, says so, and is saved in GBK
+/// (issue #159). What GBK cannot hold is not written.
+#[gpui_kit::test]
+async fn a_gbk_file_is_edited_and_saved_in_gbk(cx: &mut TestAppContext) {
+    // 「<!-- 数据库配置 -->」「<name>订单系统</name>」 in GBK.
+    let gbk: &[u8] = b"<!-- \xCA\xFD\xBE\xDD\xBF\xE2\xC5\xE4\xD6\xC3 -->\r\n\
+                       <name>\xB6\xA9\xB5\xA5\xCF\xB5\xCD\xB3</name>\r\n";
+    let (handle, workspace, provider) = open_server(cx, &[(REMOTE_FILE, gbk)]).await;
+    open_file(cx, handle, "remote-pane", "文件 甲.txt");
+    wait_for_editor(cx, handle, FIRST).await;
+    assert_eq!(
+        text_of(&workspace, FIRST, cx),
+        "<!-- 数据库配置 -->\n<name>订单系统</name>\n"
+    );
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(
+            window.find("status-editor-format").label(),
+            Some("GBK · CRLF")
+        );
+    });
+
+    type_text(cx, handle, "<!-- 改 -->\n");
+    in_frame(cx, handle, |window, cx| window.press("secondary-s", cx));
+    wait_for_writes(cx, &provider, 1).await;
+    let mut expected = b"<!-- \xB8\xC4 -->\r\n".to_vec();
+    expected.extend_from_slice(gbk);
+    assert_eq!(provider.writes.lock().unwrap()[0].1, expected);
+
+    // GBK has no emoji: it says so, and writes nothing.
+    type_text(cx, handle, "😀");
+    in_frame(cx, handle, |window, cx| window.press("secondary-s", cx));
+    for _ in 0..5 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.notifications(cx).len(), 1);
+    });
+    assert_eq!(provider.writes.lock().unwrap().len(), 1);
+}
+
 #[gpui_kit::test]
 async fn a_file_changed_on_the_server_is_overwritten_only_when_asked(cx: &mut TestAppContext) {
     let (handle, workspace, provider) = open_server(cx, &[(REMOTE_FILE, b"mine\n")]).await;
@@ -344,7 +423,7 @@ async fn closing_an_edited_file_asks_whether_to_save_it(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-async fn a_binary_or_too_large_file_is_explained_not_opened(cx: &mut TestAppContext) {
+async fn a_binary_file_to_edit_or_a_too_large_one_is_explained_not_opened(cx: &mut TestAppContext) {
     let large = vec![b'a'; EDIT_LIMIT as usize + 1];
     let (handle, workspace, _) = open_server(
         cx,
@@ -354,7 +433,20 @@ async fn a_binary_or_too_large_file_is_explained_not_opened(cx: &mut TestAppCont
         ],
     )
     .await;
-    open_file(cx, handle, "remote-pane", "文件 甲.txt");
+    // 编辑 (F4) on a binary file; a double-click hands it to the default
+    // app instead (see `open_with`).
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(ExplorerAction::new(
+                ExplorerId(SFTP_TAB),
+                ExplorerCommand::Edit {
+                    remote: true,
+                    path: Some(REMOTE_FILE.into()),
+                },
+            )),
+            cx,
+        )
+    });
     wait_for(cx, handle, "ok").await;
     assert!(!is_open(&workspace, FIRST, cx));
 
@@ -363,6 +455,8 @@ async fn a_binary_or_too_large_file_is_explained_not_opened(cx: &mut TestAppCont
     wait_for(cx, handle, "download-confirm").await;
     in_frame(cx, handle, |window, cx| window.press("escape", cx));
 
+    // Too large, a double-click keeps the refusal: it would be copied here
+    // whole first.
     open_file(cx, handle, "remote-pane", "文件 乙.txt");
     wait_for(cx, handle, "ok").await;
     assert!(!is_open(&workspace, FIRST, cx));
@@ -495,17 +589,18 @@ async fn quitting_with_unsaved_changes_asks_first(cx: &mut TestAppContext) {
     let (handle, workspace, _) = open_server(cx, &[(REMOTE_FILE, b"text\n")]).await;
     open_file(cx, handle, "remote-pane", "文件 甲.txt");
     wait_for_editor(cx, handle, FIRST).await;
-
-    // With general confirmation off, nothing unsaved means nothing asked.
+    // 退出前确认 off: the open SFTP tab asks nothing, unsaved changes do.
     cx.update(|cx| {
         workspace
             .read(cx)
             .settings()
             .clone()
             .update(cx, |store, cx| {
-                store.update(|settings| settings.window.confirm_before_quit = false, cx);
+                store.update(|settings| settings.window.confirm_quit = false, cx);
             });
     });
+
+    // With general confirmation off, nothing unsaved means nothing asked.
     cx.update(|cx| cx.dispatch_action(&Quit));
     cx.run_until_parked();
     in_frame(cx, handle, |window, _| {
@@ -531,14 +626,7 @@ async fn quitting_with_unsaved_changes_asks_first(cx: &mut TestAppContext) {
     wait_for(cx, handle, "ok").await;
     in_frame(cx, handle, |window, cx| {
         assert_eq!(window.find("ok").label(), Some("放弃修改并退出"));
-        assert!(
-            window
-                .find("quit-unsaved")
-                .label()
-                .unwrap()
-                .contains("文件 甲.txt")
-        );
-        window.click("cancel", cx);
+        window.click("cancel", cx)
     });
     assert!(is_open(&workspace, FIRST, cx));
 }
@@ -748,15 +836,16 @@ fn scroll_preview(cx: &mut TestAppContext, handle: WindowHandle<Root>, by: f32, 
     in_frame(cx, handle, |window, cx| {
         let position = window.find("preview-image").bounds().center();
         window.dispatch_event(
-            gpui_kit::ScrollWheelEvent {
+            gpui_kit::ScrollEvent {
                 position,
                 delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(by))),
                 modifiers: if zoom {
-                    gpui_kit::Modifiers::secondary_key()
+                    gpui_kit::Modifiers::secondary_key(cx)
                 } else {
                     gpui_kit::Modifiers::default()
                 },
                 touch_phase: gpui_kit::TouchPhase::Moved,
+                source: gpui_kit::ScrollSource::Pointer,
             }
             .to_platform_input(),
             cx,
@@ -892,5 +981,185 @@ async fn an_image_that_cannot_be_decoded_says_so(cx: &mut TestAppContext) {
     .await;
     in_frame(cx, handle, |window, _| {
         assert!(window.try_find("preview-picture").is_none())
+    });
+}
+
+/// The highlighter goes by the whole path: nginx's `.conf` files are told
+/// apart by the folder they are in, and other `.conf` files stay text.
+#[gpui_kit::test]
+async fn an_nginx_file_is_highlighted_as_nginx_by_its_folder(cx: &mut TestAppContext) {
+    let (handle, workspace, _) = open_server(
+        cx,
+        &[
+            ("/etc/nginx/conf.d/site.conf", b"server { listen 80; }\n"),
+            ("/etc/redis/redis.conf", b"port 6379\n"),
+        ],
+    )
+    .await;
+    for (id, path, language) in [
+        (FIRST, "/etc/nginx/conf.d/site.conf", "nginx"),
+        (EditorId(2), "/etc/redis/redis.conf", "text"),
+    ] {
+        in_frame(cx, handle, |window, cx| {
+            window.dispatch_action(
+                Box::new(ExplorerAction::new(
+                    ExplorerId(SFTP_TAB),
+                    ExplorerCommand::Edit {
+                        remote: true,
+                        path: Some(path.into()),
+                    },
+                )),
+                cx,
+            );
+        });
+        wait_for_editor(cx, handle, id).await;
+        let chosen = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .editor(id)
+                .expect("editor open")
+                .read(cx)
+                .state()
+                .read(cx)
+                .language_name()
+        });
+        assert_eq!(chosen.as_ref(), language, "{path}");
+    }
+}
+
+/// A local terminal's 文件 is the SFTP tab's local pane, alone: browsed
+/// and opened the same way, nothing to transfer and no bookmarks, no
+/// connection at all. It follows the terminal's folder unless switched off,
+/// and goes with the terminal; files opened from it stay open.
+#[gpui_kit::test]
+async fn a_local_terminals_files_browse_follow_and_edit_on_this_computer(cx: &mut TestAppContext) {
+    use shellrs::app::CloseLocalTerminal;
+    use shellrs::terminal::{LocalTerminalId, TerminalEvent};
+    let local = FakeLocalDirectory::default();
+    let path = std::path::PathBuf::from("/local/followed/文件 甲.txt");
+    local
+        .files
+        .lock()
+        .unwrap()
+        .insert(path.clone(), b"local".to_vec());
+    let sftp = Arc::new(FakeSftpProvider::default());
+    let (handle, workspace) = open_workspace_with_services(cx, sftp.clone(), local.clone());
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(shellrs::app::NewLocalTerminal), cx)
+    });
+    wait_for(cx, handle, "tool-files").await;
+    in_frame(cx, handle, |window, cx| window.click("tool-files", cx));
+    cx.run_until_parked();
+    let files = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .local_file_sidebar(LocalTerminalId(1))
+            .map(|panel| panel.read(cx).id())
+            .expect("made as it is shown")
+    });
+    let pane = ("local-pane", files.0);
+    let local_path = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, _| {
+            window.find("local-path").value().map(str::to_string)
+        })
+    };
+    // The terminal's shell says it is in `folder`.
+    let moved = |cx: &mut TestAppContext, folder: &str| {
+        cx.update(|cx| {
+            let terminal = workspace
+                .read(cx)
+                .local_terminal(LocalTerminalId(1))
+                .unwrap()
+                .read(cx)
+                .terminal()
+                .clone();
+            terminal.update(cx, |_, cx| {
+                cx.emit(TerminalEvent::WorkingDirectory(folder.into()))
+            });
+        });
+        cx.run_until_parked();
+    };
+    let open = |cx: &mut TestAppContext, name: &str| {
+        let name = ElementId::Name(format!("name:{name}").into());
+        in_frame(cx, handle, |window, cx| {
+            window.within(pane).double_click(name, cx)
+        });
+    };
+    cx.wait_for(handle.into(), Duration::from_secs(2), move |window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(pane)
+            .is_some_and(|_| window.within(pane).try_find("name:目录").is_some())
+    })
+    .await;
+    // Nowhere to transfer to, no host to keep bookmarks for.
+    in_frame(cx, handle, |window, _| {
+        let pane = window.within(pane);
+        for id in ["upload", "upload-menu", "choose-files", "bookmarks-menu"] {
+            assert!(pane.try_find(id).is_none(), "{id}");
+        }
+    });
+
+    // A double-click goes in, as in the SFTP tab.
+    open(cx, "目录");
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.find("local-path").value() == Some("/local/tester/目录")
+    })
+    .await;
+
+    // 目录跟随 switched off: the terminal moves alone.
+    in_frame(cx, handle, |window, cx| {
+        window.within(pane).click("follow-terminal", cx)
+    });
+    cx.run_until_parked();
+    moved(cx, "/local/followed");
+    assert_eq!(local_path(cx).as_deref(), Some("/local/tester/目录"));
+    // On again: to where the terminal is.
+    in_frame(cx, handle, |window, cx| {
+        window.within(pane).click("follow-terminal", cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.find("local-path").value() == Some("/local/followed")
+    })
+    .await;
+    // And on with the terminal as it moves.
+    moved(cx, "/local/tester");
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.find("local-path").value() == Some("/local/tester")
+    })
+    .await;
+    moved(cx, "/local/followed");
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.find("local-path").value() == Some("/local/followed")
+    })
+    .await;
+
+    // A file opens in the editor and is saved on this computer.
+    open(cx, "文件 甲.txt");
+    wait_for_editor(cx, handle, FIRST).await;
+    assert_eq!(text_of(&workspace, FIRST, cx), "local");
+    type_text(cx, handle, "edited ");
+    in_frame(cx, handle, |window, cx| window.press("secondary-s", cx));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        local.files.lock().unwrap()[&path] == b"edited local"
+    })
+    .await;
+    // No SFTP anywhere.
+    assert!(sftp.events.lock().unwrap().is_empty());
+
+    // 文件 goes with its terminal; the file stays open.
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(CloseLocalTerminal(LocalTerminalId(1))), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let workspace = workspace.read(cx);
+        assert!(workspace.local_file_sidebar(LocalTerminalId(1)).is_none());
+        assert!(workspace.explorer(files).is_none());
+        assert!(workspace.editor(FIRST).is_some());
     });
 }

@@ -16,7 +16,7 @@ pub mod install;
 pub mod install_linux;
 #[cfg(any(target_os = "macos", test))]
 pub mod install_macos;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub mod install_portable;
 #[cfg(any(windows, test))]
 pub mod install_windows;
@@ -29,7 +29,7 @@ pub mod verify;
 
 pub use build_info::Channel;
 pub use error::UpdateError;
-pub use feed::{HttpFeed, UpdateFeed};
+pub use feed::{HttpFeed, UpdateFeed, check_proxy};
 pub use install::{InstallKind, Installer, Launch, Relaunch, Staged, Unsupported};
 pub use manifest::{Manifest, Offer, Release};
 pub use status::{RestartImpact, Tone, UpdateBadge, UpdateStep, restart_note};

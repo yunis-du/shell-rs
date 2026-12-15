@@ -1,15 +1,18 @@
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
+    WindowExt as _,
+    button::{Button, ButtonVariant, ButtonVariants as _},
     checkbox::Checkbox,
+    collapsible::Collapsible,
     combobox::{Combobox, ComboboxEvent, ComboboxState},
-    dialog::{Cancel, Confirm, DialogButtonProps, DialogFooter},
+    dialog::{DialogAction, DialogButtonProps, DialogClose, DialogFooter},
     form::{Field, Form},
     h_flex,
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{Input, InputContentType, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
     searchable_list::{SearchableListItem, SearchableVec},
@@ -30,22 +33,26 @@ use crate::secrets::SecretRef;
 
 use super::secret_fields::SecretFields;
 use super::{
-    AuthKind, COMMON_BAUD_RATES, Credential, CredentialId, CredentialKind, DEFAULT_USER, DataBits,
-    ErrorMessage as _, FlowControl, GroupId, Host, HostDraft, HostDraftError, HostId, HostLogin,
-    HostLoginExt, HostStore, KindLabel as _, Parity, Protocol, ProtocolKind, ProxyKind,
-    ProxySettings, Route, SSH_PORT, SerialLine, SerialSettings, StopBits, TELNET_PORT,
-    TelnetSettings, credential_summary, group_options,
+    AuthKind, Backspace, COMMON_BAUD_RATES, Charset, Credential, CredentialId, CredentialKind,
+    DEFAULT_USER, DataBits, ErrorMessage as _, FlowControl, GroupId, Host, HostDraft,
+    HostDraftError, HostId, HostLogin, HostLoginExt, HostStore, KindLabel as _, LoginRule, Parity,
+    Protocol, ProtocolKind, ProxyCommandSettings, ProxyKind, ProxySettings, Route, SSH_PORT,
+    SendDelay, SerialLine, SerialSettings, StopBits, TELNET_PORT, TelnetSettings, TotpLogin,
+    TotpSettings, credential_summary, group_options,
 };
 pub use crate::shared::DeleteHandler;
 use crate::shared::{
-    Segment, SegmentedControl, confirm_delete, dismiss_form_error, form_error_notification,
-    parse_port,
+    Segment, SegmentedControl, confirm_danger, confirm_delete, dismiss_form_error,
+    form_error_notification, parse_port,
 };
 
 /// Where the dialog's top sits and how tall it may grow, as fractions of
 /// the window's height.
 const DIALOG_TOP: f32 = 0.05;
 const DIALOG_MAX_HEIGHT: f32 = 0.9;
+/// The dialog's width in rems: a little wider than a dialog's usual, for the
+/// user name and its password or credential side by side.
+const DIALOG_WIDTH: f32 = 34.;
 
 /// Why an edit keeps the host an SSH host: the other protocols' segments
 /// are disabled and say so.
@@ -143,17 +150,32 @@ enum RouteChoice {
     Direct,
     Jump,
     Proxy,
+    ProxyCommand,
 }
 
 impl RouteChoice {
     /// Every way, in the order the form lists them.
-    const ALL: [RouteChoice; 3] = [RouteChoice::Direct, RouteChoice::Jump, RouteChoice::Proxy];
+    const ALL: [RouteChoice; 4] = [
+        RouteChoice::Direct,
+        RouteChoice::Jump,
+        RouteChoice::Proxy,
+        RouteChoice::ProxyCommand,
+    ];
+
+    /// The ways a host of `protocol` can take: a proxy command is SSH's.
+    fn offered(protocol: ProtocolKind) -> &'static [RouteChoice] {
+        match protocol {
+            ProtocolKind::Ssh => &Self::ALL,
+            _ => &Self::ALL[..3],
+        }
+    }
 
     fn label(self) -> SharedString {
         match self {
             RouteChoice::Direct => t!("host.route.direct"),
             RouteChoice::Jump => t!("host.route.jump"),
             RouteChoice::Proxy => t!("host.route.proxy"),
+            RouteChoice::ProxyCommand => t!("host.route.proxy_command"),
         }
     }
 
@@ -162,11 +184,61 @@ impl RouteChoice {
             Route::Direct => RouteChoice::Direct,
             Route::Jump(_) => RouteChoice::Jump,
             Route::Proxy(_) => RouteChoice::Proxy,
+            Route::ProxyCommand(_) => RouteChoice::ProxyCommand,
         }
     }
 }
 
 /// A host the form offers as a jump host, as it was when the form opened.
+/// A row of a Telnet host's 登录后执行的命令 (issue #188): what to wait
+/// for and what to send, which a password row keeps in the keychain.
+struct RuleRow {
+    /// Names the row's elements; never another row's in the form.
+    row: u64,
+    /// The rule's own id, kept through the edit: a password's keychain
+    /// entry is under it.
+    id: SharedString,
+    expect: Entity<InputState>,
+    /// What it sends; masked while `hidden`.
+    send: Entity<InputState>,
+    hidden: bool,
+    /// For a rule saved as a password: whether the keychain has been read
+    /// back, so that an empty field means none. `None` for every other.
+    saved_loaded: Option<bool>,
+}
+
+/// What the password rules of a commit send, by the rule's id.
+type RulePasswords = Vec<(SharedString, Zeroizing<String>)>;
+
+/// A row for `rule`, `row` naming it; `saved_loaded` as [`RuleRow`] says.
+fn rule_row(
+    row: u64,
+    rule: &LoginRule,
+    saved_loaded: Option<bool>,
+    window: &mut Window,
+    cx: &mut Context<HostForm>,
+) -> RuleRow {
+    let expect = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(t!("host.dialog.login_rule_expect_placeholder"))
+            .default_value(rule.expect.clone())
+    });
+    let send = cx.new(|cx| {
+        InputState::new(window, cx)
+            .masked(rule.hidden)
+            .placeholder(t!("host.dialog.login_rule_send_placeholder"))
+            .default_value(rule.send.clone())
+    });
+    RuleRow {
+        row,
+        id: rule.id.clone(),
+        expect,
+        send,
+        hidden: rule.hidden,
+        saved_loaded,
+    }
+}
+
 #[derive(Clone)]
 struct JumpHost {
     id: HostId,
@@ -236,6 +308,10 @@ pub struct HostForm {
     /// The password of a login typed here.
     fields: Entity<SecretFields>,
     credential: Entity<SelectState<Vec<SharedString>>>,
+    /// The user to log in as with the credential: empty for the
+    /// credential's own (issue #112). Apart from `user`, so the new host's
+    /// `root` does not come along to a credential.
+    credential_user: Entity<InputState>,
     /// The credentials as they were when the form opened, parallel to the
     /// credential select's rows. The dialog is modal, so nothing can change
     /// them while it is open.
@@ -259,7 +335,39 @@ pub struct HostForm {
     proxy_user: Entity<InputState>,
     /// The proxy's password.
     proxy_secret: Entity<SecretFields>,
+    proxy_command: Entity<InputState>,
     notes: Entity<TextareaState>,
+    /// 「高级设置」 is unfolded: at first only for a host that uses what it
+    /// holds.
+    advanced_open: bool,
+    /// An SSH host fills in the one-time codes its server asks for.
+    totp: bool,
+    /// The secret they come from, in the field of a password.
+    totp_secret: Entity<SecretFields>,
+    /// Where the host being edited keeps that secret, and whether it filled
+    /// in codes when the form opened (the secret was read back then).
+    saved_totp: Option<(SecretRef, bool)>,
+    /// What the server's question for a code says; empty for the usual.
+    totp_prompt: Entity<InputState>,
+    /// What an SSH host's terminal types once logged in, a line at a time.
+    login_commands: Entity<TextareaState>,
+    /// 允许旧算法: an SSH host also offers the old algorithms (issue #4).
+    legacy_algorithms: bool,
+    /// 网络设备 / 受限 Shell: an SSH host's terminal opens its shell alone.
+    shell_only: bool,
+    /// What a Telnet host types once logged in, a row per rule.
+    login_rules: Vec<RuleRow>,
+    /// Names the next rule row.
+    next_rule_row: u64,
+    /// What the Backspace key sends in the host's terminal (issue #102),
+    /// in [`Backspace::ALL`]'s order.
+    backspace: Entity<SelectState<Vec<SharedString>>>,
+    /// 编码格式: what the host's terminal reads and types in, in
+    /// [`Charset::ALL`]'s order.
+    charset: Entity<SelectState<Vec<SharedString>>>,
+    /// 行延迟 and 字符延迟 in milliseconds, empty for none.
+    line_delay: Entity<InputState>,
+    character_delay: Entity<InputState>,
     /// A Telnet host's 自动登录: whether it is on, where it takes the
     /// user name and password from, and the prompts it waits for.
     telnet_auto_login: bool,
@@ -305,10 +413,39 @@ impl HostForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let secrets = store.read(cx).secrets();
-        let (draft, options, credentials, key_dir, jump_hosts) = {
+        let (
+            draft,
+            saved_totp,
+            rule_secrets,
+            credential_user_value,
+            options,
+            credentials,
+            key_dir,
+            jump_hosts,
+        ) = {
             let read = store.read(cx);
+            let editing_host = editing.and_then(|id| read.host(id));
             (
-                editing.and_then(|id| read.host(id)).map(Host::draft),
+                editing_host.map(Host::draft),
+                editing_host.map(|host| (host.totp_secret(), host.is_ssh() && host.totp.is_some())),
+                // Where the rules saved as passwords keep them.
+                editing_host
+                    .map(|host| {
+                        host.login_rules
+                            .iter()
+                            .filter(|rule| rule.hidden)
+                            .map(|rule| (rule.id.clone(), host.login_rule_secret(&rule.id)))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+                // The user an SSH host logs in as with its credential, when
+                // not the credential's.
+                editing_host
+                    .filter(|host| {
+                        host.is_ssh() && host.credential.is_some() && !host.user_from_credential
+                    })
+                    .map(|host| host.user.clone())
+                    .unwrap_or_default(),
                 group_options(read.groups(), &[]),
                 read.credentials().to_vec(),
                 read.key_dir().map(Path::to_path_buf),
@@ -453,6 +590,13 @@ impl HostForm {
             )
             .searchable(true)
         });
+        let credential_user = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(credential_user_placeholder(
+                    credential_ix.and_then(|ix| credentials.get(ix)),
+                ))
+                .default_value(credential_user_value)
+        });
         // Telnet: a password credential's user name and password, or
         // whatever the host already uses.
         let telnet_credentials = credentials
@@ -594,7 +738,7 @@ impl HostForm {
                 )
         });
         let proxy_secret = cx.new(|cx| {
-            let mut fields = SecretFields::new(secrets, None, window, cx);
+            let mut fields = SecretFields::new(secrets.clone(), None, window, cx);
             fields.set_password_placeholder(t!("host.dialog.optional"), window, cx);
             fields
         });
@@ -602,14 +746,129 @@ impl HostForm {
             proxy_secret.update(cx, |fields, cx| fields.load_saved(Some(secret), None, cx));
         }
 
+        let proxy_command = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("host.dialog.proxy_command_placeholder"))
+                .default_value(match &draft.route {
+                    Route::ProxyCommand(proxy) => proxy.command.to_string(),
+                    _ => String::new(),
+                })
+        });
+
         let notes = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 6)
                 .default_value(draft.notes.clone())
         });
+        let totp_secret = cx.new(|cx| {
+            let mut fields = SecretFields::new(secrets, None, window, cx);
+            fields.set_password_placeholder(t!("host.dialog.totp_secret_placeholder"), window, cx);
+            fields
+        });
+        if let Some((secret, true)) = &saved_totp {
+            let secret = secret.clone();
+            totp_secret.update(cx, |fields, cx| fields.load_saved(Some(secret), None, cx));
+        }
+        let totp_prompt = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("host.dialog.totp_prompt_placeholder"))
+                .default_value(
+                    draft
+                        .totp
+                        .as_ref()
+                        .and_then(|totp| totp.prompt.clone())
+                        .unwrap_or_default(),
+                )
+        });
+        let login_commands = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .placeholder(t!("host.dialog.login_commands_placeholder"))
+                .default_value(draft.login_commands.clone())
+        });
+        let login_rules: Vec<RuleRow> = (0_u64..)
+            .zip(&draft.login_rules)
+            .map(|(row, rule)| {
+                let saved = rule_secrets.iter().any(|(id, _)| *id == rule.id);
+                rule_row(row, rule, saved.then_some(false), window, cx)
+            })
+            .collect();
+        let next_rule_row = login_rules.len() as u64;
+        let backspace = cx.new(|cx| {
+            let ix = Backspace::ALL
+                .iter()
+                .position(|each| *each == draft.backspace)
+                .unwrap_or(0);
+            SelectState::new(
+                vec![
+                    t!("host.dialog.backspace_delete"),
+                    t!("host.dialog.backspace_control_h"),
+                ],
+                Some(IndexPath::new(ix)),
+                window,
+                cx,
+            )
+        });
+        let charset = cx.new(|cx| {
+            let ix = Charset::ALL
+                .iter()
+                .position(|each| *each == draft.charset)
+                .unwrap_or(0);
+            SelectState::new(
+                Charset::ALL.iter().map(|each| each.label()).collect(),
+                Some(IndexPath::new(ix)),
+                window,
+                cx,
+            )
+        });
+        let delay_input = |ms: u32, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("0")
+                    .default_value(if ms == 0 {
+                        String::new()
+                    } else {
+                        ms.to_string()
+                    })
+            })
+        };
+        let line_delay = delay_input(draft.send_delay.line_ms, window, cx);
+        let character_delay = delay_input(draft.send_delay.character_ms, window, cx);
+        // What the rules saved as passwords send, read off the UI thread.
+        if !rule_secrets.is_empty() {
+            let secrets = store.read(cx).secrets();
+            cx.spawn_in(window, async move |this, cx| {
+                let read = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rule_secrets
+                            .into_iter()
+                            .map(|(id, secret)| (id, secrets.get(&secret).ok().flatten()))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                this.update_in(cx, |this, window, cx| {
+                    this.fill_rule_secrets(read, window, cx)
+                })
+                .ok();
+            })
+            .detach();
+        }
 
         let subscriptions = vec![
-            cx.observe(&credential, |_, _, cx| cx.notify()),
+            cx.observe_in(&credential, window, |this, _, window, cx| {
+                let placeholder = credential_user_placeholder(this.selected_credential(cx));
+                this.credential_user.update(cx, |input, cx| {
+                    input.set_placeholder(placeholder, window, cx)
+                });
+                cx.notify();
+            }),
+            // What the credential's summary says it logs in as.
+            cx.subscribe(&credential_user, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.observe(&fields, |_, _, cx| cx.notify()),
             cx.observe(&telnet_credential, |_, _, cx| cx.notify()),
             cx.observe(&telnet_fields, |_, _, cx| cx.notify()),
@@ -660,6 +919,7 @@ impl HostForm {
             user,
             fields,
             credential,
+            credential_user,
             credentials,
             key_dir,
             telnet_auto_login: telnet.is_some()
@@ -686,7 +946,29 @@ impl HostForm {
             proxy_port,
             proxy_user,
             proxy_secret,
+            proxy_command,
             notes,
+            advanced_open: draft.totp.is_some()
+                || !draft.login_commands.is_empty()
+                || draft.legacy_algorithms
+                || !draft.login_rules.is_empty()
+                || draft.backspace != Backspace::Delete
+                || draft.charset != Charset::Utf8
+                || !draft.send_delay.is_none()
+                || draft.shell_only,
+            totp: draft.totp.is_some(),
+            totp_secret,
+            saved_totp,
+            totp_prompt,
+            login_commands,
+            legacy_algorithms: draft.legacy_algorithms,
+            shell_only: draft.shell_only,
+            login_rules,
+            next_rule_row,
+            backspace,
+            charset,
+            line_delay,
+            character_delay,
             device,
             baud,
             data_bits,
@@ -716,6 +998,10 @@ impl HostForm {
     ) -> Self {
         let mut form = Self::new(None, false, None, store, tester, window, cx);
         form.temporary = true;
+        // Its password stays in memory, so it can be typed without a keychain.
+        for fields in [&form.fields, &form.telnet_fields] {
+            fields.update(cx, |fields, _| fields.keep_in_memory());
+        }
         form.name.update(cx, |input, cx| {
             input.set_placeholder(t!("host.dialog.temporary_name_placeholder"), window, cx)
         });
@@ -758,6 +1044,9 @@ impl HostForm {
         }
         if protocol == ProtocolKind::Serial && self.ports.is_none() {
             self.look_for_ports(window, cx);
+        }
+        if !RouteChoice::offered(protocol).contains(&self.route) {
+            self.route = RouteChoice::Direct;
         }
         cx.notify();
     }
@@ -924,6 +1213,13 @@ impl HostForm {
                     ProxySettings::new(kind, host, port).with_user(user),
                 ))
             }
+            RouteChoice::ProxyCommand => {
+                let command = self.proxy_command.read(cx).value().trim().to_string();
+                if command.is_empty() {
+                    return Err(HostDraftError::ProxyCommand.message());
+                }
+                Ok(Route::ProxyCommand(ProxyCommandSettings::new(command)))
+            }
         }
     }
 
@@ -933,6 +1229,27 @@ impl HostForm {
             .read(cx)
             .selected_index(cx)
             .and_then(|ix| self.credentials.get(ix.row))
+    }
+
+    /// The user typed to log in as with the credential; empty for its own.
+    fn typed_credential_user(&self, cx: &App) -> SharedString {
+        self.credential_user
+            .read(cx)
+            .value()
+            .trim()
+            .to_string()
+            .into()
+    }
+
+    /// Who the host logs in as with `credential`: the user typed, or the
+    /// credential's.
+    fn credential_login_user(&self, credential: &Credential, cx: &App) -> SharedString {
+        let typed = self.typed_credential_user(cx);
+        if typed.is_empty() {
+            credential.user.clone()
+        } else {
+            typed
+        }
     }
 
     /// The address and port, or why they will not do.
@@ -952,23 +1269,36 @@ impl HostForm {
         let (host, port) = self.endpoint(cx)?;
         let route = self.committed_route(cx)?;
         let route_login = self.store.read(cx).route_login(&route);
+        let (totp, totp_secret) = self.committed_totp(cx)?;
+        let totp = totp.map(|totp| {
+            Box::new(TotpLogin {
+                prompt: totp.prompt.map(|prompt| prompt.to_string()),
+                secret: self.totp_secret_ref(),
+            })
+        });
         let request = match self.source.auth() {
             None => {
                 let credential = self
                     .selected_credential(cx)
                     .ok_or_else(|| t!("host.dialog.choose_credential"))?;
-                LoginTest::saved(
-                    HostLogin::with_credential(host, port, credential).with_route(route_login),
-                )
+                let user = self.credential_login_user(credential, cx);
+                LoginTest::saved(HostLogin {
+                    totp,
+                    legacy_algorithms: self.committed_legacy_algorithms(),
+                    ..HostLogin::with_credential(host, port, user, credential)
+                        .with_route(route_login)
+                })
             }
             Some(auth) => {
                 let user = self.user.read(cx).value().trim().to_string();
                 if user.is_empty() {
                     return Err(t!("host.dialog.enter_user"));
                 }
-                let mut request = LoginTest::typed(
-                    HostLogin::manual(host, port, user, auth).with_route(route_login),
-                );
+                let mut request = LoginTest::typed(HostLogin {
+                    totp,
+                    legacy_algorithms: self.committed_legacy_algorithms(),
+                    ..HostLogin::manual(host, port, user, auth).with_route(route_login)
+                });
                 // Only what the chosen way uses, which is also what the form
                 // shows.
                 let password = self.fields.read(cx).password(cx);
@@ -978,10 +1308,60 @@ impl HostForm {
                 request
             }
         };
+        let request = request.with_totp_secret(totp_secret.unwrap_or_default());
         Ok(match route {
             Route::Proxy(_) => request.with_proxy_password(self.proxy_secret.read(cx).password(cx)),
             _ => request,
         })
+    }
+
+    /// Whether the form has an SSH host offer the old algorithms: never a
+    /// 临时连接's, which has no 高级设置.
+    fn committed_legacy_algorithms(&self) -> bool {
+        self.legacy_algorithms && !self.temporary && self.protocol == ProtocolKind::Ssh
+    }
+
+    fn committed_shell_only(&self) -> bool {
+        self.shell_only && !self.temporary && self.protocol == ProtocolKind::Ssh
+    }
+
+    /// The one-time codes the form has an SSH host fill in, `None` for
+    /// none, with the secret typed to save (written as it is kept), `None`
+    /// to keep the saved one; or what is wrong with them.
+    fn committed_totp(
+        &self,
+        cx: &App,
+    ) -> Result<(Option<TotpSettings>, Option<String>), SharedString> {
+        if !self.totp || self.temporary || self.protocol != ProtocolKind::Ssh {
+            return Ok((None, None));
+        }
+        let prompt = self.totp_prompt.read(cx).value().trim().to_string();
+        let settings = TotpSettings {
+            prompt: (!prompt.is_empty()).then(|| prompt.into()),
+        };
+        let fields = self.totp_secret.read(cx);
+        let typed = fields.password(cx);
+        if typed.trim().is_empty() {
+            // The saved one is still being read back: it stays.
+            if matches!(self.saved_totp, Some((_, true))) && !fields.password_loaded() {
+                return Ok((Some(settings), None));
+            }
+            return Err(t!("host.dialog.totp_secret_required"));
+        }
+        crate::ssh::totp::parse_secret(&typed)
+            .map_err(|_| t!("host.dialog.totp_secret_invalid"))?;
+        let secret = crate::ssh::totp::normalize_secret(&typed);
+        Ok((Some(settings), Some(secret.to_string())))
+    }
+
+    /// Where the secret of the host's one-time codes is kept: the host
+    /// being edited's entry, or, for 测试连接 of a host not saved yet, one
+    /// only the form answers for.
+    fn totp_secret_ref(&self) -> SecretRef {
+        self.saved_totp
+            .as_ref()
+            .map(|(secret, _)| secret.clone())
+            .unwrap_or_else(|| SecretRef::totp(""))
     }
 
     /// The way to the Telnet host the form describes, or why there is
@@ -1233,7 +1613,7 @@ impl HostForm {
                 .selected_credential(cx)
                 .map(|credential| CommittedLogin::Saved {
                     credential: credential.id,
-                    user: credential.user.clone(),
+                    user: self.typed_credential_user(cx),
                 })
                 .ok_or_else(|| t!("host.dialog.choose_credential")),
         }
@@ -1241,12 +1621,25 @@ impl HostForm {
 
     /// Validate and write to the store. Returns whether the dialog may close.
     pub fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let send_delay = match self.committed_send_delay(cx) {
+            Ok(delay) => delay,
+            Err(error) => {
+                // Where the field is, to be put right.
+                self.advanced_open = true;
+                cx.notify();
+                window.push_notification(form_error_notification(error), cx);
+                return false;
+            }
+        };
         if self.protocol == ProtocolKind::Telnet {
-            return self.commit_telnet(window, cx);
+            return self.commit_telnet(send_delay, window, cx);
         }
         if self.protocol == ProtocolKind::Serial {
             let draft = match self.serial_draft(self.selected_group(cx), cx) {
-                Ok(draft) => draft,
+                Ok(draft) => draft
+                    .with_backspace(self.committed_backspace(cx))
+                    .with_charset(self.committed_charset(cx))
+                    .with_send_delay(send_delay),
                 Err(error) => {
                     window.push_notification(form_error_notification(error), cx);
                     return false;
@@ -1270,9 +1663,10 @@ impl HostForm {
                 endpoint,
                 self.committed_login(cx)?,
                 self.committed_route(cx)?,
+                self.committed_totp(cx)?,
             ))
         });
-        let ((host, port), login, route) = match checked {
+        let ((host, port), login, route, (totp, totp_secret)) = match checked {
             Ok(checked) => checked,
             Err(error) => {
                 window.push_notification(form_error_notification(error), cx);
@@ -1311,22 +1705,43 @@ impl HostForm {
         // The proxy's password goes the same way, under the proxy's entry.
         let proxy_change = self.proxy_change(&route, cx);
         let notes = self.notes.read(cx).value().trim().to_string();
-        let draft = draft.with_route(route).with_notes(notes);
+        // A 临时连接 has no 高级设置.
+        let login_commands = if self.temporary {
+            SharedString::default()
+        } else {
+            self.login_commands.read(cx).value()
+        };
+        let draft = draft
+            .with_route(route)
+            .with_notes(notes)
+            .with_totp(totp)
+            .with_login_commands(&login_commands)
+            .with_legacy_algorithms(self.committed_legacy_algorithms())
+            .with_shell_only(self.committed_shell_only())
+            .with_backspace(self.committed_backspace(cx))
+            .with_charset(self.committed_charset(cx))
+            .with_send_delay(send_delay);
 
         let editing = self.editing;
         self.store.update(cx, |store, cx| {
-            match editing {
+            let id = match editing {
                 Some(id) => {
                     store.update(id, draft, cx);
+                    id
                 }
-                None => {
-                    store.insert(draft, cx);
-                }
-            }
+                None => store.insert(draft, cx),
+            };
             // `update` above may have dropped the entry for the endpoint the
             // host just left; this writes the one it moved to.
             for (secret, change) in password_change.into_iter().chain(proxy_change) {
                 store.save_secret(secret, change, cx);
+            }
+            // The codes' secret is the host's own: a new host's is named
+            // once it is saved. Turned off, the store drops it.
+            if let Some(value) = totp_secret
+                && let Some(secret) = store.host(id).map(Host::totp_secret)
+            {
+                store.save_secret(secret, Some(value), cx);
             }
         });
         self.clear_secrets(window, cx);
@@ -1335,11 +1750,22 @@ impl HostForm {
 
     /// [`Self::commit`] for a Telnet host: as an SSH host's, with the
     /// password of its 自动登录, when typed here, going to the keychain.
-    fn commit_telnet(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn commit_telnet(
+        &mut self,
+        send_delay: SendDelay,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let checked = self
             .telnet_draft(self.selected_group(cx), cx)
-            .and_then(|draft| Ok((draft, self.committed_route(cx)?)));
-        let (draft, route) = match checked {
+            .and_then(|draft| {
+                Ok((
+                    draft,
+                    self.committed_route(cx)?,
+                    self.committed_login_rules(cx)?,
+                ))
+            });
+        let (draft, route, (rules, rule_passwords)) = match checked {
             Ok(checked) => checked,
             Err(error) => {
                 window.push_notification(form_error_notification(error), cx);
@@ -1348,7 +1774,13 @@ impl HostForm {
         };
         let proxy_change = self.proxy_change(&route, cx);
         let notes = self.notes.read(cx).value().trim().to_string();
-        let draft = draft.with_route(route).with_notes(notes);
+        let draft = draft
+            .with_route(route)
+            .with_notes(notes)
+            .with_login_rules(rules)
+            .with_backspace(self.committed_backspace(cx))
+            .with_charset(self.committed_charset(cx))
+            .with_send_delay(send_delay);
         let password_change = self
             .telnet_password_typed()
             .then(|| self.telnet_fields.read(cx).password_change(cx))
@@ -1356,28 +1788,203 @@ impl HostForm {
             .map(|change| (draft.password_secret(), change));
         let editing = self.editing;
         self.store.update(cx, |store, cx| {
-            match editing {
+            let id = match editing {
                 Some(id) => {
                     store.update(id, draft, cx);
+                    id
                 }
-                None => {
-                    store.insert(draft, cx);
-                }
-            }
+                None => store.insert(draft, cx),
+            };
             for (secret, change) in password_change.into_iter().chain(proxy_change) {
                 store.save_secret(secret, change, cx);
+            }
+            // A rule's password is the host's own: a new host's is named
+            // once it is saved.
+            for (rule, password) in rule_passwords {
+                if let Some(secret) = store.host(id).map(|host| host.login_rule_secret(&rule)) {
+                    store.save_secret(secret, Some(password.to_string()), cx);
+                }
             }
         });
         self.clear_secrets(window, cx);
         true
     }
 
+    /// What Backspace sends: a 临时连接 has no 高级设置.
+    fn committed_backspace(&self, cx: &App) -> Backspace {
+        if self.temporary {
+            return Backspace::Delete;
+        }
+        self.backspace
+            .read(cx)
+            .selected_index(cx)
+            .and_then(|ix| Backspace::ALL.get(ix.row).copied())
+            .unwrap_or_default()
+    }
+
+    /// 编码格式: a 临时连接 has no 高级设置, so UTF-8.
+    fn committed_charset(&self, cx: &App) -> Charset {
+        if self.temporary {
+            return Charset::Utf8;
+        }
+        self.charset
+            .read(cx)
+            .selected_index(cx)
+            .and_then(|ix| Charset::ALL.get(ix.row).copied())
+            .unwrap_or_default()
+    }
+
+    /// 行延迟 and 字符延迟 as typed, empty for none, or why not: a 临时连接
+    /// has no 高级设置.
+    fn committed_send_delay(&self, cx: &App) -> Result<SendDelay, SharedString> {
+        if self.temporary {
+            return Ok(SendDelay::default());
+        }
+        let ms = |input: &Entity<InputState>, max: u32| {
+            let typed = input.read(cx).value().trim().to_string();
+            if typed.is_empty() {
+                return Some(0);
+            }
+            typed.parse::<u32>().ok().filter(|ms| *ms <= max)
+        };
+        let line = ms(&self.line_delay, SendDelay::MAX_LINE_MS).ok_or_else(|| {
+            t!(
+                "host.dialog.line_delay_invalid",
+                max = SendDelay::MAX_LINE_MS
+            )
+        })?;
+        let character =
+            ms(&self.character_delay, SendDelay::MAX_CHARACTER_MS).ok_or_else(|| {
+                t!(
+                    "host.dialog.character_delay_invalid",
+                    max = SendDelay::MAX_CHARACTER_MS
+                )
+            })?;
+        Ok(SendDelay::new(line, character))
+    }
+
     /// The dialog is about to close and take the form with it; drop the
     /// plaintext now rather than waiting for the entity.
     fn clear_secrets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for fields in [&self.fields, &self.telnet_fields, &self.proxy_secret] {
+        for fields in [
+            &self.fields,
+            &self.telnet_fields,
+            &self.proxy_secret,
+            &self.totp_secret,
+        ] {
             fields.update(cx, |fields, cx| fields.clear(window, cx));
         }
+        for row in self.login_rules.iter().filter(|row| row.hidden) {
+            row.send
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    /// Put what the keychain had into the rows saved as passwords. A row
+    /// typed into already wins: the read lands late.
+    fn fill_rule_secrets(
+        &mut self,
+        read: Vec<(SharedString, Option<Zeroizing<String>>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (id, value) in read {
+            let Some(row) = self.login_rules.iter_mut().find(|row| row.id == id) else {
+                continue;
+            };
+            if let Some(value) = value
+                && row.send.read(cx).value().is_empty()
+            {
+                row.send
+                    .update(cx, |input, cx| input.set_value(&*value, window, cx));
+            }
+            row.saved_loaded = row.saved_loaded.map(|_| true);
+        }
+        cx.notify();
+    }
+
+    fn add_login_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let row = rule_row(
+            self.next_rule_row,
+            &LoginRule::new("", "", false),
+            None,
+            window,
+            cx,
+        );
+        self.next_rule_row += 1;
+        let expect = row.expect.clone();
+        self.login_rules.push(row);
+        expect.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn remove_login_rule(&mut self, row: u64, cx: &mut Context<Self>) {
+        self.login_rules.retain(|each| each.row != row);
+        cx.notify();
+    }
+
+    /// Move a rule one place up, or down.
+    fn move_login_rule(&mut self, row: u64, up: bool, cx: &mut Context<Self>) {
+        let Some(ix) = self.login_rules.iter().position(|each| each.row == row) else {
+            return;
+        };
+        let other = if up { ix.checked_sub(1) } else { Some(ix + 1) };
+        if let Some(other) = other.filter(|other| *other < self.login_rules.len()) {
+            self.login_rules.swap(ix, other);
+            cx.notify();
+        }
+    }
+
+    fn set_login_rule_hidden(
+        &mut self,
+        row: u64,
+        hidden: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(row) = self.login_rules.iter_mut().find(|each| each.row == row) {
+            row.hidden = hidden;
+            row.send
+                .update(cx, |input, cx| input.set_masked(hidden, window, cx));
+            cx.notify();
+        }
+    }
+
+    /// The rules as the form has them, and what the password rules send,
+    /// to write to the keychain once the host is saved; or why not. A
+    /// password row left empty keeps what was saved, while that is still
+    /// being read back; otherwise it needs one.
+    fn committed_login_rules(
+        &self,
+        cx: &App,
+    ) -> Result<(Vec<LoginRule>, RulePasswords), SharedString> {
+        let mut rules = Vec::with_capacity(self.login_rules.len());
+        let mut passwords = Vec::new();
+        for (number, row) in (1_usize..).zip(&self.login_rules) {
+            let send = row.send.read(cx).value();
+            let expect = row.expect.read(cx).value();
+            if row.hidden {
+                if !send.is_empty() {
+                    passwords.push((row.id.clone(), Zeroizing::new(send.to_string())));
+                } else if row.saved_loaded != Some(false) {
+                    return Err(t!(
+                        "host.dialog.login_rule_password_required",
+                        number = number
+                    ));
+                }
+            }
+            rules.push(LoginRule {
+                id: row.id.clone(),
+                expect,
+                send: if row.hidden {
+                    SharedString::default()
+                } else {
+                    send
+                },
+                hidden: row.hidden,
+            });
+        }
+        Ok((rules, passwords))
     }
 
     /// Validate and connect without saving: the host goes into the store's
@@ -1459,31 +2066,47 @@ impl HostForm {
         Some(id)
     }
 
-    /// The fields of a host that logs in on its own: its user, and its
-    /// password when it has one.
+    /// The fields of a host that logs in on its own: its user, and beside it
+    /// its password when it has one; without, the user takes the row.
     fn own_fields(&self, form: Form, auth: AuthKind, cx: &App) -> Form {
+        let password = auth == AuthKind::Password;
         form.child(
             Field::new()
                 .label(t!("host.dialog.user"))
-                .col_span(4)
+                .col_span(if password { 2 } else { 4 })
                 .child(Input::new(&self.user).id("host-user").small()),
         )
-        .when(auth == AuthKind::Password, |form| {
+        .when(password, |form| {
             form.child(
                 Field::new()
                     .label(t!("host.dialog.password"))
-                    .col_span(4)
+                    .col_span(2)
                     .child(self.fields.read(cx).password_input("host-password")),
             )
         })
     }
 
+    /// The user to log in as with the credential, the credential's unless
+    /// another is typed; the credential is beside it.
+    fn credential_user_field(&self) -> Field {
+        Field::new()
+            .label(t!("host.dialog.user"))
+            .col_span(2)
+            .child(
+                Input::new(&self.credential_user)
+                    .id("host-credential-user")
+                    .small(),
+            )
+    }
+
     /// The field that picks a saved credential, with what it logs in as.
     fn credential_field(&self, cx: &App) -> Field {
+        let selected = self.selected_credential(cx);
         self.credential_choice(
             CredentialChoice {
                 state: &self.credential,
-                selected: self.selected_credential(cx),
+                selected,
+                user: selected.map(|credential| self.credential_login_user(credential, cx)),
                 none: self.credentials.is_empty(),
                 id: "host-credential",
                 summary_id: "host-credential-summary",
@@ -1500,6 +2123,7 @@ impl HostForm {
             CredentialChoice {
                 state: &self.telnet_credential,
                 selected: self.selected_telnet_credential(cx),
+                user: None,
                 none: self.telnet_credentials.is_empty(),
                 id: "host-telnet-credential",
                 summary_id: "host-telnet-credential-summary",
@@ -1512,7 +2136,11 @@ impl HostForm {
 
     fn credential_choice(&self, choice: CredentialChoice<'_>, _: &App) -> Field {
         let summary = match choice.selected {
-            Some(credential) => Some(logs_in_with(credential, self.key_dir.as_deref())),
+            Some(credential) => Some(logs_in_with(
+                credential,
+                choice.user.as_ref().unwrap_or(&credential.user),
+                self.key_dir.as_deref(),
+            )),
             None if choice.none => Some(choice.hint),
             None => None,
         };
@@ -1694,18 +2322,20 @@ impl HostForm {
     /// 「连接方式」: the choice, and below it what the choice needs.
     fn route_field(&self, cx: &mut Context<Self>) -> Field {
         let route = self.route;
+        let offered = RouteChoice::offered(self.protocol);
         let choice = SegmentedControl::new("host-route")
-            .selected_index(RouteChoice::ALL.iter().position(|each| *each == route))
-            .on_change(cx.listener(|this, ix: &usize, _, cx| {
-                if let Some(route) = RouteChoice::ALL.get(*ix) {
+            .selected_index(offered.iter().position(|each| *each == route))
+            .on_change(cx.listener(move |this, ix: &usize, _, cx| {
+                if let Some(route) = offered.get(*ix) {
                     this.set_route(*route, cx);
                 }
             }))
-            .segments(RouteChoice::ALL.map(|each| Segment::new(each.label())));
+            .segments(offered.iter().map(|each| Segment::new(each.label())));
         let details = match route {
             RouteChoice::Direct => None,
             RouteChoice::Jump => Some(self.jump_box(cx).into_any_element()),
             RouteChoice::Proxy => Some(self.proxy_box(cx).into_any_element()),
+            RouteChoice::ProxyCommand => Some(self.proxy_command_box(cx).into_any_element()),
         };
         Field::new()
             .label(t!("host.dialog.route"))
@@ -1961,6 +2591,32 @@ impl HostForm {
                     .child(t!("host.dialog.proxy_note")),
             )
     }
+
+    /// The command whose stdin and stdout carry the connection's bytes.
+    fn proxy_command_box(&self, cx: &App) -> impl IntoElement {
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                Field::new()
+                    .label(t!("host.dialog.proxy_command"))
+                    .required(true)
+                    .child(
+                        Input::new(&self.proxy_command)
+                            .id("host-proxy-command")
+                            .small(),
+                    ),
+            )
+            .child(
+                div()
+                    .id("host-route-note")
+                    .test_support()
+                    .aria_label(t!("host.dialog.proxy_command_note"))
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("host.dialog.proxy_command_note")),
+            )
+    }
 }
 
 /// The hosts that can still be added as a jump host: those not in `hops`.
@@ -2028,6 +2684,7 @@ impl Render for HostForm {
                             .child(Textarea::new(&self.notes).text_sm()),
                     ),
             )
+            .child(self.advanced_field(cx))
         };
         v_flex()
             .gap_3()
@@ -2166,6 +2823,303 @@ impl HostForm {
         )
     }
 
+    /// 「高级设置」, folded away below the notes: what few hosts need.
+    fn advanced_field(&self, cx: &mut Context<Self>) -> Field {
+        let open = self.advanced_open;
+        Field::new().label_indent(false).col_span(4).child(
+            Collapsible::new()
+                .w_full()
+                .gap_2()
+                .open(open)
+                .child(
+                    h_flex().child(
+                        Button::new("host-advanced")
+                            .ghost()
+                            .small()
+                            .compact()
+                            .icon(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .label(t!("host.dialog.advanced"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.advanced_open = !this.advanced_open;
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .content(self.advanced_box(cx)),
+        )
+    }
+
+    /// What 「高级设置」 unfolds: for an SSH host, 启用动态验证码 and, once
+    /// on, the secret and the question it answers, what the terminal types
+    /// once logged in, and 允许旧算法; for a Telnet host, its login rules;
+    /// and for every host, what Backspace sends, the terminal's encoding and
+    /// how pasting waits.
+    fn advanced_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = v_flex()
+            .id("host-advanced-box")
+            .w_full()
+            .gap_3()
+            .p_3()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border);
+        let body = match self.protocol {
+            ProtocolKind::Ssh => self.ssh_advanced(body, cx),
+            ProtocolKind::Telnet => body.child(self.login_rules_field(cx)),
+            ProtocolKind::Serial => body,
+        };
+        body.child(self.backspace_field())
+            .child(self.send_delay_fields())
+    }
+
+    /// 「行延迟」 and 「字符延迟」, as Xshell and SecureCRT have them, for
+    /// the devices that drop what is pasted faster than they read.
+    fn send_delay_fields(&self) -> impl IntoElement {
+        Form::new()
+            .columns(2)
+            .child(
+                Field::new()
+                    .label(t!("host.dialog.line_delay"))
+                    .child(Input::new(&self.line_delay).id("host-line-delay").small())
+                    .description(t!("host.dialog.line_delay_note")),
+            )
+            .child(
+                Field::new()
+                    .label(t!("host.dialog.character_delay"))
+                    .child(
+                        Input::new(&self.character_delay)
+                            .id("host-character-delay")
+                            .small(),
+                    )
+                    .description(t!("host.dialog.character_delay_note")),
+            )
+    }
+
+    /// 「退格键发送」: DEL, or Ctrl+H for the devices that want it; beside
+    /// it 「编码格式」, for the servers that are not in UTF-8.
+    fn backspace_field(&self) -> impl IntoElement {
+        Form::new()
+            .columns(2)
+            .child(
+                Field::new()
+                    .label(t!("host.dialog.backspace"))
+                    .child(Select::new(&self.backspace).id("host-backspace").small())
+                    .description(t!("host.dialog.backspace_note")),
+            )
+            .child(
+                Field::new()
+                    .label(t!("host.dialog.charset"))
+                    .child(Select::new(&self.charset).id("host-charset").small())
+                    .description(t!("host.dialog.charset_note")),
+            )
+    }
+
+    /// A Telnet host's 登录后执行的命令: its label with 添加 at the right,
+    /// a row per rule (what to wait for, what to send, whether that is a
+    /// password, and moving or deleting it), and what they do.
+    fn login_rules_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let keychain = self.store.read(cx).secrets().is_available();
+        let header = h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .child(
+                // Drawn as a field's label is.
+                div()
+                    .text_sm()
+                    .font_medium()
+                    .child(t!("host.dialog.login_commands")),
+            )
+            .child(
+                Button::new("host-login-rule-add")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Plus)
+                    .label(t!("host.dialog.login_rule_add"))
+                    .on_click(cx.listener(|this, _, window, cx| this.add_login_rule(window, cx))),
+            );
+        let count = self.login_rules.len();
+        let rows = self.login_rules.iter().enumerate().map(|(ix, row)| {
+            let (id, hidden) = (row.row, row.hidden);
+            h_flex()
+                .id(("host-login-rule", id))
+                .w_full()
+                .gap_1()
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&row.expect)
+                            .id(("host-login-rule-expect", id))
+                            .small(),
+                    ),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&row.send)
+                            .id(("host-login-rule-send", id))
+                            .small()
+                            .when(hidden, |input| {
+                                input.mask_toggle().content_type(InputContentType::Password)
+                            }),
+                    ),
+                )
+                .child(
+                    Checkbox::new(("host-login-rule-hidden", id))
+                        .label(t!("host.dialog.login_rule_hidden"))
+                        .checked(hidden)
+                        .small()
+                        .disabled(!keychain && !hidden)
+                        .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                            this.set_login_rule_hidden(id, *checked, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new(("host-login-rule-up", id))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::ArrowUp)
+                        .tooltip(t!("host.dialog.login_rule_up"))
+                        .disabled(ix == 0)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.move_login_rule(id, true, cx)),
+                        ),
+                )
+                .child(
+                    Button::new(("host-login-rule-down", id))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::ArrowDown)
+                        .tooltip(t!("host.dialog.login_rule_down"))
+                        .disabled(ix + 1 == count)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.move_login_rule(id, false, cx)),
+                        ),
+                )
+                .child(
+                    Button::new(("host-login-rule-remove", id))
+                        .xsmall()
+                        .ghost()
+                        .icon(Icon::new(crate::app::CatalogIcon::Trash))
+                        .tooltip(t!("host.dialog.login_rule_remove"))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.remove_login_rule(id, cx)),
+                        ),
+                )
+        });
+        let list = if self.login_rules.is_empty() {
+            let empty = t!("host.dialog.login_rules_empty");
+            div()
+                .id("host-login-rules-empty")
+                .test_support()
+                .aria_label(empty.clone())
+                .text_sm()
+                .text_color(muted)
+                .child(empty)
+                .into_any_element()
+        } else {
+            v_flex()
+                .id("host-login-rules")
+                .w_full()
+                .gap_1()
+                .children(rows)
+                .into_any_element()
+        };
+        v_flex().w_full().gap_2().child(header).child(list).child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(t!("host.dialog.login_rules_note")),
+        )
+    }
+
+    /// 「高级设置」 of an SSH host, in `body`.
+    fn ssh_advanced(&self, body: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let muted = cx.theme().muted_foreground;
+        let body = body.child(
+            Checkbox::new("host-totp")
+                .label(t!("host.dialog.totp"))
+                .checked(self.totp)
+                .small()
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.totp = *checked;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("host.dialog.totp_note")),
+                ),
+        );
+        body.when(self.totp, |body| {
+            body.child(
+                Form::new()
+                    .columns(2)
+                    .child(
+                        Field::new()
+                            .label(t!("host.dialog.totp_secret"))
+                            .required(true)
+                            .child(self.totp_secret.read(cx).password_input("host-totp-secret")),
+                    )
+                    .child(
+                        Field::new()
+                            .label(t!("host.dialog.totp_prompt"))
+                            .child(Input::new(&self.totp_prompt).id("host-totp-prompt").small()),
+                    ),
+            )
+        })
+        .child(
+            Form::new().child(
+                Field::new()
+                    .label(t!("host.dialog.login_commands"))
+                    .child(
+                        div()
+                            .id("host-login-commands")
+                            .test_support()
+                            .w_full()
+                            .child(Textarea::new(&self.login_commands).text_sm()),
+                    )
+                    .description(t!("host.dialog.login_commands_note")),
+            ),
+        )
+        .child(
+            Checkbox::new("host-legacy-algorithms")
+                .label(t!("host.dialog.legacy_algorithms"))
+                .checked(self.legacy_algorithms)
+                .small()
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.legacy_algorithms = *checked;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("host.dialog.legacy_algorithms_note")),
+                ),
+        )
+        .child(
+            Checkbox::new("host-shell-only")
+                .label(t!("host.dialog.shell_only"))
+                .checked(self.shell_only)
+                .small()
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.shell_only = *checked;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("host.dialog.shell_only_note")),
+                ),
+        )
+    }
+
     /// An SSH host's fields: where it is, and how it logs in.
     fn ssh_fields(&self, form: Form, cx: &mut Context<Self>) -> Form {
         let source = self.source;
@@ -2195,7 +3149,9 @@ impl HostForm {
         );
         match source.auth() {
             Some(auth) => self.own_fields(form, auth, cx),
-            None => form.child(self.credential_field(cx)),
+            None => form
+                .child(self.credential_user_field())
+                .child(self.credential_field(cx).col_span(2)),
         }
     }
 }
@@ -2220,6 +3176,8 @@ type TestJob = Box<dyn FnOnce(TrustCallback) -> Result<(), String> + Send>;
 struct CredentialChoice<'a> {
     state: &'a Entity<SelectState<Vec<SharedString>>>,
     selected: Option<&'a Credential>,
+    /// Who the host logs in as with it, when not the credential's user.
+    user: Option<SharedString>,
     /// Whether there are no credentials to pick at all.
     none: bool,
     id: &'static str,
@@ -2249,9 +3207,17 @@ pub(super) fn credential_option(credential: &Credential, key_dir: Option<&Path>)
     )
 }
 
-/// What a host using `credential` logs in as and with.
-fn logs_in_with(credential: &Credential, key_dir: Option<&Path>) -> SharedString {
-    let user = &credential.user;
+/// What the user field of a host using a credential shows while empty:
+/// the credential's user, which the host then logs in as.
+fn credential_user_placeholder(credential: Option<&Credential>) -> SharedString {
+    match credential {
+        Some(credential) => credential.user.clone(),
+        None => t!("host.dialog.credential_user_placeholder"),
+    }
+}
+
+/// What a host using `credential` logs in as, `user`, and with.
+fn logs_in_with(credential: &Credential, user: &str, key_dir: Option<&Path>) -> SharedString {
     match credential.kind {
         CredentialKind::Password => t!("host.dialog.logs_in_with.password", user = user),
         CredentialKind::Key if credential.keeps_key_in(key_dir) => {
@@ -2361,7 +3327,9 @@ pub fn open_host_dialog(
                 // Taller than most with a route's details open: it starts
                 // near the top and its body scrolls rather than run off the
                 // window. Dialog geometry is an API boundary that takes
-                // `Pixels`.
+                // `Pixels`; the width follows the interface zoom through the
+                // rem.
+                .w(rems(DIALOG_WIDTH).to_pixels(window.rem_size()))
                 .margin_top(window.viewport_size().height * DIALOG_TOP)
                 .max_h(window.viewport_size().height * DIALOG_MAX_HEIGHT)
                 // Closed by its buttons or Escape, not by a click beside it.
@@ -2396,25 +3364,18 @@ fn form_footer(form: &Entity<HostForm>, commit_label: SharedString, cx: &App) ->
                     }
                 }),
         )
+        // The dialog's own parts send 取消 and the commit from inside it,
+        // wherever the focus is: 测试连接 leaves none while it works.
         .child(
             h_flex()
                 .gap_2()
                 .child(
-                    Button::new("cancel")
-                        .label(t!("common.cancel"))
-                        .small()
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(Cancel), cx);
-                        }),
+                    DialogClose::new()
+                        .child(Button::new("cancel").label(t!("common.cancel")).small()),
                 )
                 .child(
-                    Button::new("commit")
-                        .primary()
-                        .label(commit_label)
-                        .small()
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(Confirm { secondary: false }), cx);
-                        }),
+                    DialogAction::new()
+                        .child(Button::new("commit").primary().label(commit_label).small()),
                 ),
         )
 }
@@ -2436,6 +3397,7 @@ pub fn open_temporary_connection_dialog(
         move |dialog, window, cx| {
             dialog
                 .title(t!("host.dialog.title_temporary"))
+                .w(rems(DIALOG_WIDTH).to_pixels(window.rem_size()))
                 .margin_top(window.viewport_size().height * DIALOG_TOP)
                 .max_h(window.viewport_size().height * DIALOG_MAX_HEIGHT)
                 .overlay_closable(false)
@@ -2490,6 +3452,64 @@ pub fn confirm_delete_host(
         window,
         cx,
     );
+}
+
+/// Ask once before deleting several hosts selected in the tree (issue
+/// #201). As with one, their open tabs stay.
+pub fn confirm_delete_hosts(
+    count: usize,
+    dependents: Dependents,
+    on_delete: DeleteHandler,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Dependents {
+        forwards,
+        jump_users,
+    } = dependents;
+    let mut description = Vec::new();
+    if forwards > 0 {
+        description.push(tn!("host.delete_group.forwards", forwards));
+    }
+    if jump_users > 0 {
+        description.push(tn!("host.delete_hosts.jump_users", jump_users));
+    }
+    confirm_danger(
+        tn!("host.delete_hosts.title", count),
+        join_sentences(description),
+        t!("common.delete"),
+        on_delete,
+        window,
+        cx,
+    );
+}
+
+/// Ask before connecting to many hosts at once, which a stray click would
+/// open a tab each for.
+pub fn confirm_connect_hosts(
+    count: usize,
+    on_connect: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let on_connect = Rc::new(on_connect);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let on_connect = on_connect.clone();
+        alert
+            .title(tn!("host.connect_hosts.title", count))
+            .description(t!("host.connect_hosts.note"))
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text(t!("host.menu.connect"))
+                    .ok_variant(ButtonVariant::Primary)
+                    .cancel_text(t!("common.cancel")),
+            )
+            .show_cancel(true)
+            .on_ok(move |_, window, cx| {
+                on_connect(window, cx);
+                true
+            })
+    });
 }
 
 /// What the delete dialog says goes with the host. `None` for a host

@@ -32,7 +32,7 @@ use gpui_kit::component::{
     form::{Field, Form},
     h_flex,
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt as _, PopupMenu},
+    menu::PopupMenu,
     notification::Notification,
     table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
     v_flex,
@@ -44,10 +44,6 @@ use std::{cell::RefCell, rc::Rc};
 /// The search's listings have request ids from here up, far above the
 /// remote pane's own, so the tab tells their answers apart.
 pub(super) const FIND_REQUESTS: u64 = 1 << 62;
-
-/// Notifications go above a dialog, as in the main window, without covering
-/// an open menu.
-const NOTIFICATION_PRIORITY: usize = gpui_kit::base::POPUP_PRIORITY - 1;
 
 /// An SFTP tab's 查找文件 window, while it is open.
 pub(super) struct FindWindow {
@@ -395,7 +391,7 @@ impl FindFiles {
         }
     }
 
-    /// 下载…: the usual question, starting from the local pane's folder.
+    /// 下载…: the usual question, starting from where downloads go.
     fn download(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let paths: Vec<String> = self.targets(cx).iter().map(FoundFile::path).collect();
         if !paths.is_empty() {
@@ -403,7 +399,7 @@ impl FindFiles {
                 true,
                 |explorer, cx| ExplorerCommand::DownloadPaths {
                     paths,
-                    target: explorer.local().read(cx).path(),
+                    target: explorer.download_target(cx),
                 },
                 cx,
             );
@@ -669,7 +665,7 @@ impl MarqueeList for FindFiles {
 }
 
 impl Render for FindFiles {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.is_running();
         let targets = self.targets(cx);
         let single = match targets.as_slice() {
@@ -705,28 +701,6 @@ impl Render for FindFiles {
                 }
             }
         })
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                marquee::press_empty(this, event.modifiers, cx)
-            }),
-        )
-        // One menu for results and empty space, on the list, not on its
-        // rows: see `FilePane`.
-        .context_menu({
-            let (view, menu_hit) = (cx.weak_entity(), self.menu_hit.clone());
-            move |menu, _, cx| {
-                let Some(view) = view.upgrade() else {
-                    return menu;
-                };
-                let state = view.read(cx).menu_state(cx);
-                if menu_hit.borrow().is_some() {
-                    state.result_menu(menu)
-                } else {
-                    state.empty_menu(menu)
-                }
-            }
-        })
         .child(
             DataTable::new(&self.table)
                 .stripe(false)
@@ -735,6 +709,20 @@ impl Render for FindFiles {
         )
         .child(self.marquee.canvas())
         .children(self.marquee.rectangle(cx));
+        // One menu for results and empty space, on the list, not on its
+        // rows: see `FilePane`.
+        let (view, menu_hit) = (cx.weak_entity(), self.menu_hit.clone());
+        let results = marquee::list_menu(results, cx, move |menu, _, cx| {
+            let Some(view) = view.upgrade() else {
+                return menu;
+            };
+            let state = view.read(cx).menu_state(cx);
+            if menu_hit.borrow().is_some() {
+                state.result_menu(menu)
+            } else {
+                state.empty_menu(menu)
+            }
+        });
         let theme = cx.theme();
         v_flex()
             .id("find-files")
@@ -883,13 +871,6 @@ impl Render for FindFiles {
                                     ),
                             ),
                     ),
-            )
-            // 删除's question, and what went wrong, above it as in the main
-            // window.
-            .children(Root::render_dialog_layer(window, cx))
-            .children(
-                Root::render_notification_layer(window, cx)
-                    .map(|layer| deferred(layer).with_priority(NOTIFICATION_PRIORITY)),
             )
     }
 }
@@ -1106,7 +1087,7 @@ impl TableDelegate for FoundFiles {
             .size_full()
             .when(column.key.as_ref() == "size", |this| this.justify_end())
             .when(column.key.as_ref() == "name", |this| this.px_1p5())
-            .on_any_mouse_down(move |_, _, _| geometry.pressed.set(Pressed::Title))
+            .capture_any_mouse_down(move |_, _, _| geometry.pressed.set(Pressed::Title))
             // The table keeps the arrows in its columns, which only a
             // `refresh` gives it again.
             .on_click(cx.listener(move |table, _, _, cx| {
@@ -1175,7 +1156,10 @@ impl TableDelegate for FoundFiles {
                 let geometry = self.geometry.clone();
                 let right_click = {
                     let (path, menu_hit) = (path.clone(), self.menu_hit.clone());
-                    cx.listener(move |table, _: &MouseDownEvent, window, cx| {
+                    cx.listener(move |table, event: &MouseDownEvent, window, cx| {
+                        if event.button != MouseButton::Right {
+                            return;
+                        }
                         table.delegate_mut().select_pressed(&path);
                         *menu_hit.borrow_mut() = Some(path.clone());
                         window.focus(&table.focus_handle(cx), cx);
@@ -1210,8 +1194,10 @@ impl TableDelegate for FoundFiles {
                         }
                     })
                     .child(label)
-                    .on_any_mouse_down(move |_, _, _| geometry.pressed.set(Pressed::Name))
-                    .on_mouse_down(MouseButton::Right, right_click)
+                    // Noted as the press goes down: the list's menu stops a
+                    // right-click before it bubbles back up.
+                    .capture_any_mouse_down(move |_, _, _| geometry.pressed.set(Pressed::Name))
+                    .capture_any_mouse_down(right_click)
                     // Select (⌘ adds or removes, Shift extends); a
                     // double-click goes to the result, as WinSCP's does.
                     .on_click(cx.listener(move |table, event: &ClickEvent, window, cx| {
@@ -1221,7 +1207,7 @@ impl TableDelegate for FoundFiles {
                         let modifiers = event.modifiers();
                         let mode = if modifiers.shift {
                             ClickMode::Extend
-                        } else if modifiers.secondary() {
+                        } else if modifiers.secondary(cx) {
                             ClickMode::Toggle
                         } else {
                             ClickMode::Replace
@@ -1349,6 +1335,8 @@ impl ExplorerPanel {
             display_id: window.display(cx).map(|display| display.id()),
             window_min_size: Some(gpui_kit::size(px(520.), px(380.))),
             app_id: Some(crate::app::DESKTOP_APP_ID.into()),
+            // The frame the main window has, 使用系统标题栏 or not.
+            window_decorations: crate::app::SystemTitleBar::get(cx).decorations(),
             ..TitleBar::window_options()
         };
         let mut view = None;

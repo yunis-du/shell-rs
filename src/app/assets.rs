@@ -19,6 +19,7 @@ icon_assets!(
         Upload,
         Download,
         Import,
+        Share,
         Trash,
         Pencil,
         RefreshCw,
@@ -33,6 +34,15 @@ icon_assets!(
         House,
         FolderUp,
         FolderRoot,
+        // 同步浏览 in the SFTP toolbars.
+        Link,
+        // 在主机列表中定位 on tab menus, 定位 in 查找文件.
+        LocateFixed,
+        // 插入路径 and 移动到… in the file lists (issue #198).
+        TextCursorInput,
+        FolderInput,
+        // The AI assistant's calls that run no command.
+        ScrollText,
         FolderSymlink,
         FileSymlink,
         FilePlus,
@@ -45,6 +55,8 @@ icon_assets!(
         Play,
         Square,
         ArrowLeftRight,
+        // 传输文件 (XMODEM, YMODEM) in a terminal's menu.
+        ArrowDownUp,
         ArrowRightToLine,
         ArrowLeftToLine,
         Laptop,
@@ -72,6 +84,7 @@ icon_assets!(
         ArrowDownLeft,
         ArrowUpRight,
         ListFilter,
+        LayoutList,
         CircleStop,
         OctagonX,
         ServerCog,
@@ -93,7 +106,18 @@ icon_assets!(
         FileSearch,
         SquareDashedText,
         CopyPlus,
-        CloudSync
+        CloudSync,
+        BotMessageSquare,
+        // AI 助手's 批准方式.
+        Hand,
+        ShieldCheck,
+        ShieldAlert,
+        // Icons a promotion's text link may start with (`promotion::ICONS`).
+        Smartphone,
+        TabletSmartphone,
+        Gift,
+        Sparkles,
+        Rocket
     ]
 );
 
@@ -150,6 +174,18 @@ const BRAND_ICONS: &[(&str, &[u8])] = &[(
 /// Docker's whale, for `Icon::path`.
 pub const DOCKER_ICON: &str = "icons/brand/docker.svg";
 
+/// Lucide icons newer than the catalog `gpui-kit-assets` ships (Lucide
+/// 1.43.0), copied from Lucide (ISC, `assets/icons/lucide/LICENSE`) in the
+/// same form. Once gpui-kit's catalog has one, use it through `ExtraIcons`
+/// and delete the copy.
+const LUCIDE_ICONS: &[(&str, &[u8])] = &[(
+    STATUS_ICON,
+    include_bytes!("../../assets/icons/lucide/monitor-activity.svg"),
+)];
+
+/// 状态's icon (issue #220), Lucide's `monitor-activity`, for `Icon::path`.
+pub const STATUS_ICON: &str = "icons/lucide/monitor-activity.svg";
+
 /// Asset source for the application: the default component bundle plus the
 /// extra icons, the marks above and the SFTP lists' color icons.
 pub struct AppAssets;
@@ -159,6 +195,7 @@ impl AssetSource for AppAssets {
         if let Some((_, bytes)) = OS_ICONS
             .iter()
             .chain(BRAND_ICONS)
+            .chain(LUCIDE_ICONS)
             .chain(FILE_ICON_ASSETS)
             .find(|(name, _)| *name == path)
         {
@@ -177,6 +214,7 @@ impl AssetSource for AppAssets {
             OS_ICONS
                 .iter()
                 .chain(BRAND_ICONS)
+                .chain(LUCIDE_ICONS)
                 .chain(FILE_ICON_ASSETS)
                 .map(|(name, _)| *name)
                 .filter(|name| name.starts_with(path))
@@ -214,6 +252,77 @@ mod tests {
             .expect("in the bundle");
         assert!(bytes.starts_with(b"<svg"));
         assert!(String::from_utf8_lossy(&bytes).contains("<title>Docker</title>"));
+    }
+
+    #[test]
+    fn status_has_lucides_monitor_activity() {
+        let bytes = AppAssets
+            .load(super::STATUS_ICON)
+            .unwrap()
+            .expect("in the bundle");
+        assert!(bytes.starts_with(b"<svg"));
+        assert!(String::from_utf8_lossy(&bytes).contains("stroke=\"currentColor\""));
+    }
+
+    #[test]
+    fn every_sidebar_tool_has_its_icon_in_the_bundle() {
+        for tool in crate::app::ToolKind::ALL {
+            let path = tool.icon_path();
+            let bytes = AppAssets.load(&path).unwrap();
+            assert!(
+                bytes.is_some_and(|bytes| bytes.starts_with(b"<svg")),
+                "{tool:?}: {path}"
+            );
+        }
+    }
+
+    /// The catalog names every Lucide icon; the bundle holds only those
+    /// listed in `ExtraIcons`, and one left out draws nothing. Every one
+    /// the code names must be there.
+    #[test]
+    fn every_catalog_icon_the_code_names_is_in_the_bundle() {
+        let mut names = std::collections::BTreeSet::new();
+        let mut folders = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|extension| extension != "rs") {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                for (_, rest) in source.match_indices("CatalogIcon::").map(|(at, _)| {
+                    let rest = &source[at + "CatalogIcon::".len()..];
+                    (at, rest)
+                }) {
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    // A variant, not a constant such as `ALL`.
+                    if name.starts_with(|c: char| c.is_ascii_uppercase())
+                        && name.chars().any(|c| c.is_ascii_lowercase())
+                    {
+                        names.insert(name);
+                    }
+                }
+            }
+        }
+        assert!(names.contains("Bookmark"), "the scan found nothing");
+        let missing: Vec<_> = names
+            .iter()
+            .filter(|name| {
+                let icon = super::CatalogIcon::ALL
+                    .iter()
+                    .find(|icon| format!("{icon:?}") == **name)
+                    .unwrap_or_else(|| panic!("{name} is no catalog icon"));
+                AppAssets.load(&icon.path()).ok().flatten().is_none()
+            })
+            .collect();
+        assert!(missing.is_empty(), "not in ExtraIcons: {missing:?}");
     }
 
     #[test]

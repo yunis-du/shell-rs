@@ -128,6 +128,10 @@ pub enum StoreError {
     Secret {
         problem: SecretProblem,
     },
+    /// A model service of AI 助手 as its form gave it.
+    AiProvider {
+        problem: crate::assistant::AiProviderProblem,
+    },
     /// The core is gone.
     Closed,
     /// What should never happen: a bug in ShellRS.
@@ -738,7 +742,7 @@ async fn save_host(
 }
 
 /// `draft` checked against the data, for host `id` or a new one.
-fn checked_host(
+pub(crate) fn checked_host(
     data: &HostData,
     id: Option<HostId>,
     draft: hosts::HostDraft,
@@ -747,9 +751,45 @@ fn checked_host(
         Some(id) => Some(saved_host(data, id.0).ok_or(StoreError::NotFound)?),
         None => None,
     };
-    let draft = draft.validated().map_err(|error| StoreError::Host {
+    let mut draft = draft.validated().map_err(|error| StoreError::Host {
         problem: error.into(),
     })?;
+    // The apps' forms have no user for a credential, and keep sending the
+    // one typed before it: a host using a credential logs in as the
+    // credential's user, unless the desktop has it log in as another,
+    // which an edit keeps.
+    if draft.credential.is_some()
+        && !old.is_some_and(|old| {
+            old.credential.is_some() && !old.user_from_credential && old.user == draft.user
+        })
+    {
+        draft.user = Default::default();
+    }
+    // Nor have they the one-time codes the desktop fills in, what its
+    // terminal types once logged in, or 允许旧算法: an edit keeps them as
+    // they were, while the host stays SSH.
+    draft.totp = old
+        .filter(|_| draft.protocol.is_ssh())
+        .and_then(|old| old.totp.clone());
+    draft.login_commands = old
+        .filter(|_| draft.protocol.is_ssh())
+        .map(|old| old.login_commands.clone())
+        .unwrap_or_default();
+    draft.legacy_algorithms = old
+        .filter(|_| draft.protocol.is_ssh())
+        .is_some_and(|old| old.legacy_algorithms);
+    draft.shell_only = old
+        .filter(|_| draft.protocol.is_ssh())
+        .is_some_and(|old| old.shell_only);
+    // Nor a Telnet host's login rules, what Backspace sends, how long
+    // pasting waits or the terminal's 编码格式.
+    draft.login_rules = old
+        .filter(|_| draft.protocol.is_telnet())
+        .map(|old| old.login_rules.clone())
+        .unwrap_or_default();
+    draft.backspace = old.map(|old| old.backspace).unwrap_or_default();
+    draft.send_delay = old.map(|old| old.send_delay).unwrap_or_default();
+    draft.charset = old.map(|old| old.charset).unwrap_or_default();
     if draft.group.is_some_and(|group| data.group(group).is_none()) {
         return Err(StoreError::GroupNotFound);
     }
@@ -1006,6 +1046,10 @@ impl From<Change> for ChangeKind {
             | Change::HostOs
             | Change::SidebarTool
             | Change::DirectoryFollow
+            | Change::SyncBrowsing
+            | Change::StatusShown
+            | Change::HistoryFile
+            | Change::LegacyServer
             | Change::NewSnippet
             | Change::SaveSnippet
             | Change::DeleteSnippet
@@ -1021,7 +1065,130 @@ impl From<Change> for ChangeKind {
             | Change::DeleteSavedTerminal
             | Change::MoveTerminalNode
             | Change::SavedTerminalTabs
+            | Change::NewAiProvider
+            | Change::SaveAiProvider
+            | Change::DeleteAiProvider
             | Change::Batch => Self::Other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shellrs_hosts::{
+        AuthKind, Backspace, Charset, CredentialDraft, CredentialKind, HostData, HostDraft,
+        LoginRule, SendDelay, TotpSettings,
+    };
+
+    use super::checked_host;
+
+    #[test]
+    fn a_host_using_a_credential_keeps_only_the_user_the_desktop_gave_it() {
+        let mut data = HostData::empty();
+        let key = data.insert_credential_unnotified(CredentialDraft::new(
+            "部署",
+            CredentialKind::Agent,
+            "deploy",
+        ));
+        let draft = |user: &str| {
+            HostDraft::new("web", "10.0.0.1", 22, user, AuthKind::Password, None)
+                .with_credential(key)
+        };
+        // What the app's form held before the credential is not kept.
+        let checked = |id, user| checked_host(&data, id, draft(user)).unwrap().user;
+        assert_eq!(checked(None, "root").as_ref(), "");
+        let web = data.insert_unnotified(draft("admin"));
+        let checked = |id, user| checked_host(&data, id, draft(user)).unwrap().user;
+        assert_eq!(checked(Some(web), "admin").as_ref(), "admin");
+        assert_eq!(checked(Some(web), "root").as_ref(), "");
+    }
+
+    #[test]
+    fn an_edit_on_the_phone_keeps_the_one_time_codes_the_desktop_set() {
+        let mut data = HostData::empty();
+        let totp = Some(TotpSettings {
+            prompt: Some("OTP verification code".into()),
+        });
+        let draft = || HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None);
+        let web = data.insert_unnotified(draft().with_totp(totp.clone()));
+        // The app's form says nothing of them.
+        assert_eq!(checked_host(&data, Some(web), draft()).unwrap().totp, totp);
+        assert_eq!(checked_host(&data, None, draft()).unwrap().totp, None);
+        // A Telnet host has none.
+        let telnet = HostDraft::telnet("web", "10.0.0.1", 23, None);
+        assert_eq!(checked_host(&data, Some(web), telnet).unwrap().totp, None);
+    }
+
+    #[test]
+    fn an_edit_on_the_phone_keeps_login_rules_backspace_send_delays_and_charset() {
+        let mut data = HostData::empty();
+        let telnet = || HostDraft::telnet("switch", "10.0.0.5", 23, None);
+        let rules = vec![LoginRule::new("Switch>", "enable", false)];
+        let delays = SendDelay::new(200, 10);
+        let switch = data.insert_unnotified(
+            telnet()
+                .with_login_rules(rules.clone())
+                .with_backspace(Backspace::ControlH)
+                .with_send_delay(delays)
+                .with_charset(Charset::Gbk),
+        );
+        // The app's form says nothing of them.
+        let checked = checked_host(&data, Some(switch), telnet()).unwrap();
+        assert_eq!(checked.login_rules, rules);
+        assert_eq!(checked.backspace, Backspace::ControlH);
+        assert_eq!(checked.send_delay, delays);
+        assert_eq!(checked.charset, Charset::Gbk);
+        let fresh = checked_host(&data, None, telnet()).unwrap();
+        assert_eq!(fresh.login_rules, []);
+        assert_eq!(fresh.backspace, Backspace::Delete);
+        assert_eq!(fresh.send_delay, SendDelay::default());
+        assert_eq!(fresh.charset, Charset::Utf8);
+        // An SSH host has no rules, but keeps the rest.
+        let ssh = HostDraft::new("switch", "10.0.0.5", 22, "admin", AuthKind::Password, None);
+        let checked = checked_host(&data, Some(switch), ssh).unwrap();
+        assert_eq!(checked.login_rules, []);
+        assert_eq!(checked.backspace, Backspace::ControlH);
+        assert_eq!(checked.send_delay, delays);
+        assert_eq!(checked.charset, Charset::Gbk);
+    }
+
+    #[test]
+    fn an_edit_on_the_phone_keeps_a_host_opening_its_shell_alone() {
+        let mut data = HostData::empty();
+        let draft = || HostDraft::new("switch", "10.0.0.5", 22, "admin", AuthKind::Password, None);
+        let switch = data.insert_unnotified(draft().with_shell_only(true));
+        let alone = |id, draft| checked_host(&data, id, draft).unwrap().shell_only;
+        assert!(alone(Some(switch), draft()));
+        assert!(!alone(None, draft()));
+        let telnet = HostDraft::telnet("switch", "10.0.0.5", 23, None);
+        assert!(!alone(Some(switch), telnet));
+    }
+
+    #[test]
+    fn an_edit_on_the_phone_keeps_old_algorithms_allowed() {
+        let mut data = HostData::empty();
+        let draft = || HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None);
+        let web = data.insert_unnotified(draft().with_legacy_algorithms(true));
+        // The app's form says nothing of them.
+        let allowed = |id, draft| checked_host(&data, id, draft).unwrap().legacy_algorithms;
+        assert!(allowed(Some(web), draft()));
+        assert!(!allowed(None, draft()));
+        // A Telnet host has none.
+        let telnet = HostDraft::telnet("web", "10.0.0.1", 23, None);
+        assert!(!allowed(Some(web), telnet));
+    }
+
+    #[test]
+    fn an_edit_on_the_phone_keeps_what_the_desktop_types_once_logged_in() {
+        let mut data = HostData::empty();
+        let draft = || HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None);
+        let web = data.insert_unnotified(draft().with_login_commands("sudo -i"));
+        // The app's form says nothing of them.
+        let typed = |id, draft| checked_host(&data, id, draft).unwrap().login_commands;
+        assert_eq!(typed(Some(web), draft()).as_ref(), "sudo -i");
+        assert_eq!(typed(None, draft()).as_ref(), "");
+        // A Telnet host has none.
+        let telnet = HostDraft::telnet("web", "10.0.0.1", 23, None);
+        assert_eq!(typed(Some(web), telnet).as_ref(), "");
     }
 }

@@ -6,7 +6,8 @@ use gpui_kit::component::{
     Placement,
     dock::{DockPlacement, InsertTarget, PanelId},
 };
-use shellrs::app::Shortcut;
+use shellrs::app::{Shortcut, ShowTab};
+use shellrs::shared::TabStrip;
 
 #[gpui_kit::test]
 fn tab_close_button_closes_the_terminal_and_disconnects(cx: &mut TestAppContext) {
@@ -227,16 +228,34 @@ async fn quick_connect_finds_saved_hosts_and_connects_one(cx: &mut TestAppContex
     let row = |id: HostId| ("quick-connect-host", id.0);
 
     in_frame(cx, handle, |window, cx| {
+        // The lists, then a new local terminal beside them on the left
+        // (issue #170); on the right the connections, the theme and 设置.
         let controls = [
+            "show-hosts",
+            "show-forwards",
+            "show-credentials",
+            "new-local-terminal",
             "title-quick-connect",
             "temporary-connection",
-            "new-local-terminal",
+            "theme-toggle",
+            "open-settings",
         ]
         .map(|id| window.find(id).bounds());
         for pair in controls.windows(2) {
-            assert!(pair[0].right() <= pair[1].left());
+            assert!(pair[0].right() <= pair[1].left(), "{pair:?}");
             assert_eq!(pair[0].size, pair[1].size);
         }
+        // Medium buttons at the chrome's own rem: 32 pixels with 16-pixel
+        // icons, on Windows too since PR #182.
+        assert_eq!(controls[0].size.height, px(32.));
+        // Up in the title bar, the window's commands at its far end.
+        let sidebar = window.find("workspace-sidebar").bounds();
+        assert!(
+            controls
+                .iter()
+                .all(|button| button.bottom() <= sidebar.top())
+        );
+        assert!(controls[4].left() > sidebar.right());
         assert_eq!(
             window.find("title-quick-connect").label(),
             Some("快速连接…")
@@ -443,12 +462,11 @@ fn both_tabs_of_one_host_stay_closable(cx: &mut TestAppContext) {
 
     // The terminal tab is active and focused; opening SFTP puts a second tab
     // for the same host beside it and activates that one.
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.click(("sftp", FIRST_NEW_TERMINAL), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
+    dispatch_from_workspace(
+        cx,
+        handle,
+        OpenSftpFromTerminal(RemoteTerminalId(FIRST_NEW_TERMINAL)),
+    );
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -535,7 +553,7 @@ async fn double_clicking_a_tab_toggles_the_host_sidebar(cx: &mut TestAppContext)
 /// has a keyboard dispatch path when the sidebar starts hidden.
 #[gpui_kit::test]
 fn the_left_sidebar_keeps_its_visibility_after_reopening(cx: &mut TestAppContext) {
-    use shellrs::app::ShowForwards;
+    use shellrs::app::ToggleForwardList;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.json");
@@ -551,7 +569,7 @@ fn the_left_sidebar_keeps_its_visibility_after_reopening(cx: &mut TestAppContext
             Arc::new(FakeConnectionTester::default()),
         )
     };
-    let assert_shown = |cx: &mut TestAppContext, handle, shown| {
+    let assert_shown = |cx: &mut TestAppContext, handle, shown: bool| {
         in_frame(cx, handle, |window, _| {
             assert_eq!(
                 window
@@ -559,11 +577,11 @@ fn the_left_sidebar_keeps_its_visibility_after_reopening(cx: &mut TestAppContext
                     .is_some_and(|sidebar| sidebar.visible()),
                 shown
             );
-            if shown {
-                assert_eq!(window.find("toggle-hosts").label(), Some("隐藏侧栏"));
-            } else {
-                assert!(window.try_find("toggle-hosts").is_none());
-            }
+            // Hidden, the sidebar marks no list.
+            let marked = ["show-hosts", "show-forwards", "show-credentials"]
+                .iter()
+                .any(|id| window.find(*id).checked() == Some(true));
+            assert_eq!(marked, shown);
         });
         let (settings, problem) = SettingsStore::load(path.clone());
         assert!(problem.is_none());
@@ -572,28 +590,177 @@ fn the_left_sidebar_keeps_its_visibility_after_reopening(cx: &mut TestAppContext
 
     let (handle, _) = open(cx, HostStore::empty());
     assert_shown(cx, handle, true);
-    in_frame(cx, handle, |window, cx| window.click("toggle-hosts", cx));
+    in_frame(cx, handle, |window, cx| window.click("show-hosts", cx));
     assert_shown(cx, handle, false);
 
     let (handle, _) = open(cx, HostStore::empty());
     assert_shown(cx, handle, false);
     in_frame(cx, handle, |window, cx| {
         assert_eq!(window.find("recent-hosts").focused(), Some(true));
-        window.dispatch_action(Box::new(FocusSearch), cx);
+        window.dispatch_action(Box::new(ToggleHostPanel), cx);
     });
     assert_shown(cx, handle, true);
 
     let (handle, _) = open(cx, HostStore::seed());
     assert_shown(cx, handle, true);
-    in_frame(cx, handle, |window, cx| window.click("toggle-hosts", cx));
+    in_frame(cx, handle, |window, cx| window.click("show-hosts", cx));
     assert_shown(cx, handle, false);
 
     let (handle, _) = open(cx, HostStore::seed());
     assert_shown(cx, handle, false);
     in_frame(cx, handle, |window, cx| {
-        window.dispatch_action(Box::new(ShowForwards), cx);
+        window.dispatch_action(Box::new(ToggleForwardList), cx);
     });
     assert_shown(cx, handle, true);
+}
+
+/// 紧凑模式 (PR #182): a shorter title bar and status bar, a narrower tool
+/// switch and smaller buttons; off again, everything as it was.
+#[gpui_kit::test]
+fn compact_mode_shortens_the_bars_and_narrows_the_tool_switch(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    in_frame(cx, handle, |window, cx| {
+        window.click(("terminal-tab", INITIAL_WEB_TERMINAL), cx)
+    });
+    let compact = |on: bool, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .settings()
+                .clone()
+                .update(cx, |store, cx| {
+                    store.update(|settings| settings.interface.compact_mode = on, cx)
+                });
+        });
+        cx.run_until_parked();
+    };
+    // What is below the title bar moves up with it; the status bar starts
+    // where the dock area ends.
+    let measure = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, _| {
+            let title = window.find("workspace-sidebar").bounds().top();
+            let status = window.viewport_size().height - window.find("dock-area").bounds().bottom();
+            let switch = window.find("tool-switch").bounds().size.width;
+            let button = window.find("show-hosts").bounds().size.width;
+            let tool = window.find("tool-snippets").bounds().size.width;
+            (title, status, switch, button, tool)
+        })
+    };
+    let usual = measure(cx);
+    compact(true, cx);
+    let tight = measure(cx);
+    // 34 pixels down to 28, the status bar 6 shorter, and small buttons of
+    // 24 in the chrome.
+    assert_eq!(usual.0 - tight.0, px(6.), "{usual:?} {tight:?}");
+    assert_eq!(usual.1 - tight.1, px(6.), "{usual:?} {tight:?}");
+    assert!(tight.2 < usual.2, "{usual:?} {tight:?}");
+    assert_eq!((tight.3, tight.4), (px(24.), px(24.)), "{tight:?}");
+    compact(false, cx);
+    assert_eq!(measure(cx), usual);
+}
+
+/// The window chrome, the title bar's and the tool switch's controls, is laid
+/// out at a rem of its own (issue #170, PR #182): the same 32-pixel buttons
+/// on every platform and at every 界面字号, inside the bar, while the rest of
+/// the window follows it.
+#[gpui_kit::test]
+fn the_title_bar_keeps_its_size_at_any_interface_font_size(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    in_frame(cx, handle, |window, cx| {
+        window.click(("terminal-tab", INITIAL_WEB_TERMINAL), cx)
+    });
+    let mut searches = Vec::new();
+    for font_size in [12., 20.] {
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .settings()
+                .clone()
+                .update(cx, |store, cx| {
+                    store.update(|settings| settings.interface.font_size = font_size, cx);
+                });
+        });
+        cx.run_until_parked();
+        in_frame(cx, handle, |window, _| {
+            let below_bar = window.find("workspace-sidebar").bounds().top();
+            for id in [
+                "show-hosts",
+                "new-local-terminal",
+                "title-quick-connect",
+                "open-settings",
+            ] {
+                let button = window.find(id).bounds();
+                assert_eq!(button.size, size(px(32.), px(32.)), "{id} at {font_size}");
+                assert!(button.bottom() <= below_bar, "{id} at {font_size}");
+            }
+            let tool = window.find("tool-snippets").bounds();
+            assert_eq!(tool.size, size(px(32.), px(32.)), "tool at {font_size}");
+            // Two pixels either side of the buttons, and its border.
+            let switch = window.find("tool-switch").bounds();
+            assert_eq!(switch.size.width, px(37.), "tool switch at {font_size}");
+            searches.push(window.find("host-search").bounds().size.height);
+        });
+    }
+    assert!(searches[1] > searches[0], "{searches:?}");
+}
+
+/// Each list's button in the title bar shows its list, or hides the sidebar
+/// when its list is up (issue #170). ⌘B hides it as well and brings back
+/// the list it last showed, and the keys still work with the sidebar gone.
+#[gpui_kit::test]
+fn a_list_button_hides_the_sidebar_showing_its_list(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    let state = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, cx| {
+            let open = workspace
+                .read(cx)
+                .dock_area()
+                .read(cx)
+                .is_dock_open(DockPlacement::Left);
+            let marked = ["show-hosts", "show-forwards", "show-credentials"]
+                .map(|id| window.find(id).checked() == Some(true));
+            assert_eq!(marked.contains(&true), open, "{marked:?}");
+            let showing = |id| window.try_find(id).is_some_and(|it| it.visible());
+            (
+                open,
+                marked,
+                showing("host-search"),
+                showing("credential-search"),
+            )
+        })
+    };
+    assert_eq!(state(cx), (true, [true, false, false], true, false));
+
+    // Another list's button switches; the one up hides the sidebar.
+    in_frame(cx, handle, |window, cx| {
+        window.click("show-credentials", cx)
+    });
+    assert_eq!(state(cx), (true, [false, false, true], false, true));
+    in_frame(cx, handle, |window, cx| {
+        window.click("show-credentials", cx)
+    });
+    assert_eq!(state(cx), (false, [false; 3], false, false));
+
+    // ⌘B, from the keyboard, brings the credentials back, and hides them.
+    for open in [true, false] {
+        in_frame(cx, handle, |window, cx| {
+            window.dispatch_action(Box::new(ToggleHostPanel), cx);
+        });
+        assert_eq!(state(cx), (open, [false, false, open], false, open));
+    }
+
+    // Hidden, a list's button shows that list, not the last one.
+    in_frame(cx, handle, |window, cx| window.click("show-hosts", cx));
+    assert_eq!(state(cx), (true, [true, false, false], true, false));
+    in_frame(cx, handle, |window, cx| window.click("show-hosts", cx));
+    assert_eq!(state(cx), (false, [false; 3], false, false));
+
+    // 设置 is in the title bar, there with the sidebar hidden.
+    in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
+    in_frame(cx, handle, |window, _| {
+        assert!(window.find("settings").visible());
+        assert_eq!(window.find("settings-tab").label(), Some("设置"));
+    });
 }
 
 /// A middle click on a tab's title closes the tab, as its × does; the
@@ -663,11 +830,12 @@ fn the_mouse_wheel_scrolls_the_tabs(cx: &mut TestAppContext) {
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.dispatch_event(
-            gpui_kit::ScrollWheelEvent {
+            gpui_kit::ScrollEvent {
                 position: bar.center(),
                 delta: gpui_kit::ScrollDelta::Lines(point(0., 3.)),
                 modifiers: gpui_kit::Modifiers::default(),
                 touch_phase: gpui_kit::TouchPhase::Moved,
+                source: gpui_kit::ScrollSource::Pointer,
             }
             .to_platform_input(),
             cx,
@@ -680,6 +848,99 @@ fn the_mouse_wheel_scrolls_the_tabs(cx: &mut TestAppContext) {
         after > before,
         "the tabs did not scroll: {before:?} → {after:?}"
     );
+}
+
+/// The tabs that do not fit are listed at the end of the bar, and picking
+/// one shows it (#210). While every tab fits there is no list.
+#[gpui_kit::test]
+fn the_tabs_that_do_not_fit_are_listed(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    // The bar goes by where the titles were drawn the frame before.
+    let render = |cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    render(cx);
+    cx.update_window(handle.into(), |_, window, _| {
+        assert!(window.try_find("tab-list-button").is_none());
+    })
+    .unwrap();
+
+    for _ in 0..30 {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(ConnectHost(HostId(WEB_01))), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    render(cx);
+    let first = RemoteTerminalId(INITIAL_WEB_TERMINAL);
+    let first_panel = cx.read(|cx| {
+        PanelId::from(
+            workspace
+                .read(cx)
+                .remote_terminal(first)
+                .unwrap()
+                .entity_id(),
+        )
+    });
+    // The last tab opened is shown, the first scrolled out of view and
+    // listed.
+    cx.read(|cx| {
+        let hidden = TabStrip::hidden(&[first_panel], cx);
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].0, CenterTab::Terminal(first));
+        assert_eq!(hidden[0].1.as_ref(), "web-01");
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        // Among the bar's own controls.
+        let bar = window.find("center-tab-bar").bounds();
+        let button = window.find("tab-list-button").bounds();
+        assert!(button.left() > bar.left() && button.right() < bar.right());
+        // Short of the bar, so its hover leaves the bar room.
+        assert!(button.top() > bar.top() && button.bottom() < bar.bottom());
+        window.click("tab-list-button", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("popup-menu").visible());
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // What its item dispatches.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(ShowTab(CenterTab::Terminal(first))), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    render(cx);
+    cx.update_window(handle.into(), |_, window, _| {
+        let bar = window.find("center-tab-bar").bounds();
+        let tab = window.find(("terminal-tab", INITIAL_WEB_TERMINAL)).bounds();
+        assert!(
+            tab.left() >= bar.left() && tab.right() <= bar.right(),
+            "the tab was not scrolled into view: {tab:?} in {bar:?}"
+        );
+        // Others still do not fit.
+        assert!(window.find("tab-list-button").visible());
+    })
+    .unwrap();
+    cx.read(|cx| {
+        assert_eq!(
+            workspace.read(cx).active_tab(),
+            Some(CenterTab::Terminal(first))
+        );
+        assert!(TabStrip::hidden(&[first_panel], cx).is_empty());
+    });
 }
 
 #[gpui_kit::test]
@@ -889,7 +1150,8 @@ fn show_snippets(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
 fn deferred_terminal_activation_does_not_steal_dialog_focus(cx: &mut TestAppContext) {
     use shellrs::app::{NewHost, NewLocalTerminal, SwitchToTab};
 
-    let (handle, _) = open_workspace(cx);
+    use gpui_kit::Focusable as _;
+    let (handle, workspace) = open_workspace(cx);
     in_frame(cx, handle, |window, cx| window.click("host-search", cx));
     in_frame(cx, handle, |window, cx| {
         // Dock activation happens after the action which opens the dialog.
@@ -915,7 +1177,12 @@ fn deferred_terminal_activation_does_not_steal_dialog_focus(cx: &mut TestAppCont
     in_frame(cx, handle, |window, cx| {
         window.click("host-name", cx);
         window.input("draft", cx);
-        window.dispatch_action(Box::new(NewLocalTerminal), cx);
+        // GPUI traps normal dispatch inside the dialog. Simulate a command
+        // arriving through the workspace while the field owns focus.
+        workspace
+            .read(cx)
+            .focus_handle(cx)
+            .dispatch_action(&NewLocalTerminal, window, cx);
     });
     in_frame(cx, handle, |window, cx| {
         let name = window.find("host-name");
@@ -1217,7 +1484,7 @@ async fn the_tool_sidebar_goes_with_terminals_only(cx: &mut TestAppContext) {
         window.dispatch_action(Box::new(OpenSettings), cx)
     });
     assert_eq!(shown(cx), (false, false));
-    // A local terminal has the switch with 项目, then 命令片段, and no
+    // A local terminal has the switch with 命令片段, 项目 and 文件, and no
     // other tool; closed until opened.
     in_frame(cx, handle, |window, cx| {
         window.dispatch_action(Box::new(NewLocalTerminal), cx)
@@ -1226,7 +1493,8 @@ async fn the_tool_sidebar_goes_with_terminals_only(cx: &mut TestAppContext) {
     in_frame(cx, handle, |window, _| {
         let projects = window.find("tool-projects").bounds();
         let snippets = window.find("tool-snippets").bounds();
-        assert!(projects.top() < snippets.top());
+        assert!(snippets.top() < projects.top());
+        assert!(window.try_find("tool-files").is_some());
         assert!(window.try_find("tool-history").is_none());
         assert!(window.try_find(("tool-sidebar-local", 1_u64)).is_none());
     });
@@ -1645,7 +1913,7 @@ fn the_sidebar_hides_from_its_footer_and_reopens_from_the_host_icon(cx: &mut Tes
             assert!(button.visible());
             let panel = window.find("workspace-sidebar").bounds();
             let gap = window.rem_size() * 0.5;
-            let settings = window.find("open-settings").bounds();
+            let settings = window.find("sidebar-settings").bounds();
             assert!(
                 (panel.right() - button.bounds().right() - gap).abs() <= px(1.),
                 "button {:?}, panel {:?}, gap {:?}",
@@ -1656,10 +1924,7 @@ fn the_sidebar_hides_from_its_footer_and_reopens_from_the_host_icon(cx: &mut Tes
             assert!((panel.bottom() - button.bounds().bottom() - gap).abs() <= px(1.));
             assert_eq!(button.bounds().center().y, settings.center().y);
             assert!(button.bounds().left() > settings.right());
-            assert_eq!(
-                button.bounds().size,
-                window.find("theme-toggle").bounds().size
-            );
+            assert_eq!(button.bounds().size.height, settings.size.height);
             assert_eq!(button.label(), Some("隐藏侧栏"));
             let area = workspace.read(cx).dock_area().read(cx);
             assert!(area.is_dock_open(DockPlacement::Left));
@@ -1778,7 +2043,7 @@ fn the_sidebars_keep_their_widths_until_reset(cx: &mut TestAppContext) {
     assert_eq!(widths(cx, &workspace), (px(280.), px(320.)));
     in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
     in_frame(cx, handle, |window, cx| {
-        window.within("settings").click("0-7", cx)
+        window.within("settings").click("0-8", cx)
     });
     // Nothing to restore yet.
     in_frame(cx, handle, |window, _| {
@@ -1796,6 +2061,7 @@ fn the_sidebars_keep_their_widths_until_reset(cx: &mut TestAppContext) {
     let dragged = SidebarWidths {
         left: Some(f32::from(left).round()),
         right: Some(400.),
+        assistant: None,
     };
     assert_eq!(saved(), dragged);
 

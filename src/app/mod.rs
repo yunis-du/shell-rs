@@ -4,8 +4,10 @@ mod actions;
 mod app_icon;
 mod assets;
 mod computer;
+mod keystrokes;
 #[cfg(target_os = "macos")]
 mod menu_bar;
+mod opened_folders;
 mod paths;
 mod quit;
 mod rendering;
@@ -13,15 +15,19 @@ mod shortcuts;
 mod system_hotkey;
 #[cfg(windows)]
 mod tray;
+mod window_decorations;
 mod window_focus;
+pub(crate) use window_focus::{content_focus_blocked, focus_content};
 mod window_hiding;
 
 pub use actions::*;
 pub use app_icon::show_logo_when_unbundled;
-pub use assets::{AppAssets, CatalogIcon, DOCKER_ICON};
+pub use assets::{AppAssets, CatalogIcon, DOCKER_ICON, STATUS_ICON};
 pub use computer::computer_name;
+pub use keystrokes::{parse_keys, unparse_keys};
 #[cfg(target_os = "macos")]
 pub use menu_bar::show_menu_bar;
+pub use opened_folders::{note_opened_urls, take_opened_folders};
 pub use paths::{
     PORTABLE_BIN, PORTABLE_DATA, SETUP_UNINSTALLER, cli_endpoint, cli_socket_path,
     compose_history_path, data_dir, database_path, keys_dir, portable_root, settings_path,
@@ -38,8 +44,11 @@ pub use system_hotkey::{system_hotkey_available, take_system_hotkey_press};
 pub use tray::listen_for_tray;
 #[cfg(windows)]
 pub(crate) use tray::sync as sync_window_tray;
-pub(crate) use window_focus::{content_focus_blocked, focus_content};
-pub use window_hiding::{MainWindow, bring_forward, hide_when_closed, restore_window, send_back};
+pub use window_decorations::SystemTitleBar;
+pub use window_hiding::{
+    MainWindow, bring_forward, close_main_window, hide_when_closed, quit_on_close, restore_window,
+    send_back,
+};
 
 use gpui_kit::component::Theme;
 use gpui_kit::*;
@@ -53,6 +62,9 @@ pub(crate) const UPSTREAM_REPOSITORY: &str = "https://github.com/since2006/shell
 
 /// Key context of the host panel, for bindings that only apply there.
 pub const HOST_PANEL_CONTEXT: &str = "HostPanel";
+/// Key context of the host panel's tree, inside `HOST_PANEL_CONTEXT`: the
+/// arrow keys move through it, not through the search field.
+pub const HOST_TREE_CONTEXT: &str = "HostTree";
 pub const RECENT_HOSTS_CONTEXT: &str = "RecentHosts";
 /// Key context of the port-forwarding list.
 pub const FORWARD_PANEL_CONTEXT: &str = "ForwardPanel";
@@ -67,6 +79,8 @@ pub const LOCAL_FILE_LIST_CONTEXT: &str = "LocalFileList";
 pub const REMOTE_FILE_LIST_CONTEXT: &str = "RemoteFileList";
 /// The 查找文件 window of an SFTP tab.
 pub const FIND_FILES_CONTEXT: &str = "FindFiles";
+/// 状态, where Escape goes back from a host's details to the cards.
+pub const STATUS_PANEL_CONTEXT: &str = "StatusPanel";
 
 /// What Linux desktops match ShellRS's windows to its launcher by, for its
 /// icon in the dock: Wayland's app_id and X11's `WM_CLASS`, as
@@ -98,6 +112,7 @@ pub fn database_unavailable(error: &anyhow::Error) -> SharedString {
 /// Initialize GPUI Kit and everything global to the application.
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
+    crate::editor::register_languages();
     // Before ours: rebuilding the keymap starts from gpui-kit's own.
     shortcuts::keep_kit_bindings(cx);
     deepen_list_hover(cx);

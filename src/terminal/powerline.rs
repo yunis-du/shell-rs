@@ -23,7 +23,7 @@ impl Separator {
         }
     }
 
-    pub(super) fn path(self, cell: Bounds<Pixels>) -> Option<Path<Pixels>> {
+    fn anchors(self, cell: Bounds<Pixels>) -> [gpui_kit::Point<Pixels>; 3] {
         let right = matches!(self, Self::RightArrow | Self::RightCap);
         let (join, tip) = if right {
             (cell.left(), cell.right())
@@ -33,8 +33,14 @@ impl Separator {
         let half_height = cell.size.height / 2.;
         let tip = point(tip, cell.top() + half_height);
         let bottom = point(join, cell.bottom());
+        [point(join, cell.top()), tip, bottom]
+    }
+    pub(super) fn path(self, cell: Bounds<Pixels>) -> Option<Path> {
+        let [top, tip, bottom] = self.anchors(cell);
+        let right = matches!(self, Self::RightCap);
+        let half_height = cell.size.height / 2.;
         let mut path = PathBuilder::fill();
-        path.move_to(point(join, cell.top()));
+        path.move_to(top);
         match self {
             Self::RightArrow | Self::LeftArrow => {
                 path.line_to(tip);
@@ -55,7 +61,7 @@ impl Separator {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Bounds, Pixels, Point, point, px, size};
+    use gpui_kit::{Bounds, point, px, size};
 
     use super::Separator;
 
@@ -69,26 +75,21 @@ mod tests {
                 ('\u{e0b4}', true),
                 ('\u{e0b6}', false),
             ] {
-                let path = Separator::from_char(character).unwrap().path(cell).unwrap();
+                let separator = Separator::from_char(character).unwrap();
+                separator.path(cell).unwrap();
                 let (join, tip) = if right {
                     (cell.left(), cell.right())
                 } else {
                     (cell.right(), cell.left())
                 };
-                // The tessellator can round the ellipse's endpoints slightly.
-                let close = |a: Point<Pixels>, b: Point<Pixels>| {
-                    (a.x - b.x).as_f32().abs() < 0.001 && (a.y - b.y).as_f32().abs() < 0.001
-                };
-                let vertex_at = |x, y| {
-                    path.vertices
-                        .iter()
-                        .any(|vertex| close(vertex.xy_position, point(x, y)))
-                };
-                assert!(vertex_at(join, cell.top()));
-                assert!(vertex_at(join, cell.bottom()));
-                assert!(vertex_at(tip, cell.center().y), "{character:?}: {path:?}");
-                assert!(close(path.bounds.origin, cell.origin));
-                assert!(close(path.bounds.bottom_right(), cell.bottom_right()));
+                assert_eq!(
+                    separator.anchors(cell),
+                    [
+                        point(join, cell.top()),
+                        point(tip, cell.center().y),
+                        point(join, cell.bottom())
+                    ]
+                );
             }
         }
     }

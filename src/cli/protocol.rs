@@ -603,6 +603,10 @@ pub enum RouteDetails {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password_saved: Option<bool>,
     },
+    /// A host reached through an external command (OpenSSH's ProxyCommand).
+    ProxyCommand {
+        command: String,
+    },
 }
 
 /// What `hosts create` sets and `hosts update` changes: every field may be
@@ -679,6 +683,9 @@ pub enum RouteFields {
         )]
         password: Option<Option<Secret>>,
     },
+    // No proxy command: what it says runs on this computer, and the CLI is
+    // for agents (as with one-time codes). `hosts update` without a route
+    // keeps it.
 }
 
 /// Deleted, with what went with it.
@@ -840,6 +847,7 @@ mod tests {
             open: Some(OpenLink {
                 url: "ssh://token@10.0.0.9:2222".into(),
                 tab: Some("堡垒机".into()),
+                session: None,
             }),
         };
         let wire = serde_json::to_vec(&with_link).unwrap();

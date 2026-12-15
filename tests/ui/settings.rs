@@ -1,6 +1,8 @@
 //! 设置: the tab, 外观, 外部 CLI and the title bar's theme switch.
 
 use crate::support::*;
+use shellrs::app::{Shortcut, SystemTitleBar};
+use shellrs::settings::CompactMode;
 
 /// The app's list hover is in effect, not the theme's own (a 0.6 alpha):
 /// deepened, and dark halved to stay fainter than a selected row.
@@ -40,7 +42,7 @@ fn theme_toggle_flips_mode(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn settings_open_from_the_host_list_as_one_tab(cx: &mut TestAppContext) {
+fn settings_open_from_the_title_bar_as_one_tab(cx: &mut TestAppContext) {
     let (handle, workspace) = open_workspace(cx);
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -112,8 +114,12 @@ fn settings_open_from_the_host_list_as_one_tab(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(window.find("settings").visible());
         assert_eq!(window.find("settings").focused(), Some(true));
-        // The platform close shortcut closes it like any other tab.
-        window.press("secondary-w", cx);
+        // The platform close shortcut closes it like any other tab: ⌘W, or
+        // Ctrl+Shift+W on Windows and Linux.
+        let close = Shortcut::find("close-tab")
+            .expect("the close-tab shortcut")
+            .default_keys();
+        window.press(close, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -370,6 +376,21 @@ fn terminal_themes_follow_the_appearance_and_a_card_chooses_one(cx: &mut TestApp
             Some(true)
         );
         assert_eq!(window.find(card(light)).checked(), Some(false));
+        // The cards come below 外观 › 常规, under the fold since 紧凑模式.
+        let page = window.find("settings").bounds();
+        window.dispatch_event(
+            gpui_kit::ScrollEvent {
+                position: point(page.right() - px(6.), page.top() + px(60.)),
+                delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                modifiers: gpui_kit::Modifiers::default(),
+                touch_phase: gpui_kit::TouchPhase::Moved,
+                source: gpui_kit::ScrollSource::Pointer,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    });
+    in_frame(cx, handle, |window, cx| {
         window.click(card(light), cx);
     });
     cx.update(|cx| {
@@ -447,6 +468,122 @@ fn terminal_themes_follow_the_appearance_and_a_card_chooses_one(cx: &mut TestApp
     cx.update(|cx| assert_eq!(cx.theme().theme_name().as_ref(), "Default Light"));
 }
 
+/// 外观 › 深色背景图: a picture chosen with the system's picker is the dark
+/// appearance's alone, the terminals show it while it is on, and 清除 takes
+/// it away.
+#[gpui_kit::test]
+fn a_background_image_is_chosen_for_one_appearance(cx: &mut TestAppContext) {
+    use shellrs::terminal::TerminalBackground;
+
+    let dir = tempfile::tempdir().unwrap();
+    let picture = dir.path().join("night.png");
+    std::fs::write(&picture, b"picture").unwrap();
+    let (handle, workspace) = open_workspace(cx);
+    let settings = cx.update(|cx| workspace.read(cx).settings().clone());
+    let set = |change: fn(&mut shellrs::settings::AppSettings), cx: &mut TestAppContext| {
+        cx.update(|cx| settings.update(cx, |settings, cx| settings.update(change, cx)));
+        cx.run_until_parked();
+    };
+    let shown = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            TerminalBackground::current(cx)
+                .map(|background| (background.image().to_path_buf(), background.opacity()))
+        })
+    };
+    let dark = |cx: &mut TestAppContext| {
+        cx.update(|cx| settings.read(cx).settings().terminal_background.dark)
+    };
+    set(|settings| settings.appearance = Appearance::Dark, cx);
+    assert_eq!(shown(cx), None);
+
+    in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.within("settings").click("0-0", cx)
+    });
+    // Below the themes, past the window's fold. Scrolled at the page's right
+    // edge, never over a list of themes, which would take the whole wheel
+    // itself; the page lays out a group once it comes into view, so a step
+    // at a time until it is there.
+    for _ in 0..10 {
+        let shown = in_frame(cx, handle, |window, _| {
+            window.try_find("background-image-dark").is_some()
+        });
+        if shown {
+            break;
+        }
+        in_frame(cx, handle, |window, cx| {
+            let page = window.find("settings").bounds();
+            let position = point(page.right() - px(6.), page.top() + px(60.));
+            window.dispatch_event(
+                gpui_kit::ScrollEvent {
+                    position,
+                    delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-500.))),
+                    modifiers: gpui_kit::Modifiers::default(),
+                    touch_phase: gpui_kit::TouchPhase::Moved,
+                    source: gpui_kit::ScrollSource::Pointer,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+    }
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("background-image-dark").label(), Some("未选择"));
+        window.click("background-choose-dark", cx)
+    });
+    assert!(cx.did_prompt_for_paths());
+    let chosen = picture.clone();
+    cx.simulate_path_prompt_response(move |_| Some(vec![chosen.clone()]));
+    cx.run_until_parked();
+
+    // Settings kept in memory use the picture where it is; it is on now,
+    // and the light appearance has none.
+    let background = dark(cx);
+    assert_eq!(background.image.as_deref(), Some(picture.as_path()));
+    assert!(background.enabled);
+    cx.update(|cx| {
+        let light = settings.read(cx).settings().terminal_background.light;
+        assert_eq!(light.image, None);
+    });
+    assert_eq!(shown(cx), Some((picture.clone(), 0.3)));
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(
+            window.find("background-image-dark").label(),
+            Some("night.png")
+        );
+    });
+
+    // Light, the terminals show nothing; dark again, the picture.
+    set(|settings| settings.appearance = Appearance::Light, cx);
+    assert_eq!(shown(cx), None);
+    set(|settings| settings.appearance = Appearance::Dark, cx);
+    set(
+        |settings| settings.terminal_background.dark.opacity = 0.8,
+        cx,
+    );
+    assert_eq!(shown(cx), Some((picture.clone(), 0.8)));
+
+    // 启用 off keeps the picture for later.
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within("settings")
+            .within("group-3")
+            .within("item-0")
+            .click("check", cx)
+    });
+    assert!(!dark(cx).enabled);
+    assert_eq!(dark(cx).image.as_deref(), Some(picture.as_path()));
+    assert_eq!(shown(cx), None);
+
+    in_frame(cx, handle, |window, cx| {
+        window.click("background-clear-dark", cx)
+    });
+    assert_eq!(dark(cx).image, None);
+    assert_eq!(shown(cx), None);
+    // The user's own picture stays where it was.
+    assert!(picture.exists());
+}
+
 #[gpui_kit::test]
 fn the_window_settings_are_on_until_turned_off(cx: &mut TestAppContext) {
     let (handle, workspace) = open_workspace(cx);
@@ -456,7 +593,7 @@ fn the_window_settings_are_on_until_turned_off(cx: &mut TestAppContext) {
     in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
     // 应用 comes right before 关于.
     in_frame(cx, handle, |window, cx| {
-        window.within("settings").click("0-7", cx)
+        window.within("settings").click("0-8", cx)
     });
     let switch = |item: usize| {
         move |window: &mut gpui_kit::Window| {
@@ -488,7 +625,7 @@ fn closing_to_the_tray_is_off_and_offered_only_on_windows(cx: &mut TestAppContex
     let (handle, workspace) = open_workspace(cx);
     in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
     in_frame(cx, handle, |window, cx| {
-        window.within("settings").click("0-7", cx);
+        window.within("settings").click("0-8", cx);
     });
     in_frame(cx, handle, |window, _| {
         let offered = gpui_kit::base::test_support::snapshots(window)
@@ -572,11 +709,12 @@ fn terminal_cursor_settings_apply_to_open_and_restarted_terminals(cx: &mut TestA
     in_frame(cx, handle, |window, cx| {
         let position = window.find("terminal-font-preview").bounds().center();
         window.dispatch_event(
-            gpui_kit::ScrollWheelEvent {
+            gpui_kit::ScrollEvent {
                 position,
                 delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-450.))),
                 modifiers: gpui_kit::Modifiers::default(),
                 touch_phase: gpui_kit::TouchPhase::Moved,
+                source: gpui_kit::ScrollSource::Pointer,
             }
             .to_platform_input(),
             cx,
@@ -587,7 +725,7 @@ fn terminal_cursor_settings_apply_to_open_and_restarted_terminals(cx: &mut TestA
         let mut group = page.within("group-1");
         assert_eq!(
             group
-                .within("item-3")
+                .within("item-4")
                 .within("terminal-cursor-style")
                 .find(0usize)
                 .checked(),
@@ -595,7 +733,7 @@ fn terminal_cursor_settings_apply_to_open_and_restarted_terminals(cx: &mut TestA
         );
         let bounds = [0usize, 1, 2].map(|ix| {
             let item = group
-                .within("item-3")
+                .within("item-4")
                 .within("terminal-cursor-style")
                 .find(ix);
             assert!(item.visible());
@@ -607,10 +745,12 @@ fn terminal_cursor_settings_apply_to_open_and_restarted_terminals(cx: &mut TestA
         }
         assert!(bounds[0].right() <= bounds[1].left());
         assert!(bounds[1].right() <= bounds[2].left());
-        let mut row = group.within("item-4");
+        let mut row = group.within("item-5");
         assert!(row.find("check").visible());
         assert_eq!(row.find("check").checked(), Some(true));
         row.click("check", cx);
+        // 关闭标签前确认, which the fixture turns off.
+        assert_eq!(group.within("item-7").find("check").checked(), Some(false));
     });
     assert_cursor(CursorShape::Block, false, cx);
     cx.update(|cx| {
@@ -636,24 +776,33 @@ fn terminal_cursor_settings_apply_to_open_and_restarted_terminals(cx: &mut TestA
             if ix == 1 {
                 window.within("terminal-cursor-style").click(ix, cx);
             } else {
-                // The same choice is reachable through keyboard focus and Space.
+                // The keyboard reaches it too, as in any radio group: Tab
+                // enters on the checked choice, and Down moves on and
+                // chooses.
                 for _ in 0..64 {
                     window.focus_next(cx);
                     window.render_frame(cx);
-                    if window.within("terminal-cursor-style").find(ix).focused() == Some(true) {
+                    if window
+                        .within("terminal-cursor-style")
+                        .find(ix - 1)
+                        .focused()
+                        == Some(true)
+                    {
                         break;
                     }
                 }
                 assert_eq!(
-                    window.within("terminal-cursor-style").find(ix).focused(),
+                    window
+                        .within("terminal-cursor-style")
+                        .find(ix - 1)
+                        .focused(),
                     Some(true)
                 );
-                window.press("space", cx);
-                window.dispatch_event(
-                    gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent {
-                        keystroke: gpui_kit::Keystroke::parse("space").unwrap(),
-                    }),
-                    cx,
+                window.press("down", cx);
+                window.render_frame(cx);
+                assert_eq!(
+                    window.within("terminal-cursor-style").find(ix).focused(),
+                    Some(true)
                 );
             }
         });
@@ -745,6 +894,120 @@ fn the_interface_font_size_is_set_on_the_appearance_page(cx: &mut TestAppContext
     cx.update(|cx| assert_eq!(cx.theme().font_size.as_f32(), 18.));
 }
 
+/// 外观 › 常规 › 紧凑模式: off until switched on, then the whole window
+/// redraws at the compact density and the settings keep the choice.
+#[gpui_kit::test]
+fn compact_mode_is_off_until_switched_on_in_the_appearance_page(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    cx.update(|cx| assert!(!CompactMode::get(cx)));
+    in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.within("settings").click("0-0", cx)
+    });
+
+    // 紧凑模式 is the fourth item in 外观 › 常规.
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(
+            window
+                .within("settings")
+                .within("group-0")
+                .within("item-3")
+                .find("check")
+                .checked(),
+            Some(false)
+        );
+    });
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within("settings")
+            .within("group-0")
+            .within("item-3")
+            .click("check", cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(CompactMode::get(cx));
+        assert!(
+            workspace
+                .read(cx)
+                .settings()
+                .read(cx)
+                .settings()
+                .interface
+                .compact_mode
+        );
+    });
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(
+            window
+                .within("settings")
+                .within("group-0")
+                .within("item-3")
+                .find("check")
+                .checked(),
+            Some(true)
+        );
+    });
+}
+
+/// 外观 › 常规 › 使用系统标题栏 (issue #196): only on Linux, the one
+/// platform where an app chooses who draws its frame. There it is off until
+/// switched on, and then the settings keep the choice and the windows ask
+/// the desktop for its frame.
+#[gpui_kit::test]
+fn the_system_title_bar_is_a_choice_on_linux_only(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    cx.update(|cx| assert_eq!(SystemTitleBar::get(cx), SystemTitleBar(false)));
+    in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.within("settings").click("0-0", cx)
+    });
+
+    // The fifth item, after 紧凑模式.
+    let switch = |window: &mut gpui_kit::Window| {
+        let item = window
+            .within("settings")
+            .within("group-0")
+            .try_find("item-4");
+        item.map(|_| {
+            window
+                .within("settings")
+                .within("group-0")
+                .within("item-4")
+                .find("check")
+                .checked()
+        })
+    };
+    let shown = in_frame(cx, handle, |window, _| switch(window));
+    if !cfg!(target_os = "linux") {
+        assert_eq!(shown, None);
+        return;
+    }
+    assert_eq!(shown, Some(Some(false)));
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within("settings")
+            .within("group-0")
+            .within("item-4")
+            .click("check", cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(SystemTitleBar::get(cx), SystemTitleBar(true));
+        assert!(
+            workspace
+                .read(cx)
+                .settings()
+                .read(cx)
+                .settings()
+                .interface
+                .system_title_bar
+        );
+    });
+    let shown = in_frame(cx, handle, |window, _| switch(window));
+    assert_eq!(shown, Some(Some(true)));
+}
+
 /// 设置 › SFTP › 传输: 最大同时传输数量 shows three, marked as the default,
 /// and then what the settings hold.
 #[gpui_kit::test]
@@ -756,13 +1019,14 @@ fn the_sftp_page_says_how_many_files_move_at_once(cx: &mut TestAppContext) {
         window.within("settings").click("0-2", cx)
     });
     let shown = |window: &mut gpui_kit::Window| {
-        window
-            .within("settings")
-            .within("group-0")
-            .within("item-0")
-            .find("btn")
-            .label()
-            .map(str::to_string)
+        dropdown_value(
+            window
+                .within("settings")
+                .within("group-0")
+                .within("item-0")
+                .find("btn")
+                .label(),
+        )
     };
     in_frame(cx, handle, |window, _| {
         assert_eq!(shown(window).as_deref(), Some("3（默认）"))
@@ -804,11 +1068,12 @@ fn scroll_to_highlight_rules(cx: &mut TestAppContext, handle: WindowHandle<Root>
     in_frame(cx, handle, |window, cx| {
         let position = window.find("highlight-preview").bounds().center();
         window.dispatch_event(
-            gpui_kit::ScrollWheelEvent {
+            gpui_kit::ScrollEvent {
                 position,
                 delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-600.))),
                 modifiers: gpui_kit::Modifiers::default(),
                 touch_phase: gpui_kit::TouchPhase::Moved,
+                source: gpui_kit::ScrollSource::Pointer,
             }
             .to_platform_input(),
             cx,
@@ -818,16 +1083,37 @@ fn scroll_to_highlight_rules(cx: &mut TestAppContext, handle: WindowHandle<Root>
 
 #[gpui_kit::test]
 async fn highlight_rules_are_edited_in_place_on_their_page(cx: &mut TestAppContext) {
-    use shellrs::terminal::{HighlightColor, TerminalHighlights};
+    use shellrs::terminal::{HighlightColor, HighlightRule, TerminalHighlights};
 
-    let (handle, workspace) = open_workspace(cx);
+    // Three rules of the user's, rows 0 to 2; the presets have tests of
+    // their own.
+    let ip = r"\b\d{1,3}(\.\d{1,3}){3}\b";
+    let mut settings = settings_store();
+    settings.update_unnotified(|settings| {
+        settings.terminal_highlight.rules = [
+            ("ERROR", HighlightColor::RED),
+            ("WARN", HighlightColor::AMBER),
+            (ip, HighlightColor::BLUE),
+        ]
+        .into_iter()
+        .map(|(pattern, color)| HighlightRule {
+            pattern: pattern.into(),
+            color,
+            ..HighlightRule::default()
+        })
+        .collect();
+    });
+    let (handle, workspace) = open_workspace_with_settings_and_tester(
+        cx,
+        HostStore::seed(),
+        settings,
+        Arc::new(FakeConnectionTester::default()),
+    );
     in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
-    // 关键字高亮 comes after 终端 and SFTP, with the examples a new
-    // installation starts with: rows 0 to 2.
+    // 关键字高亮 comes after 终端 and SFTP.
     in_frame(cx, handle, |window, cx| {
         window.within("settings").click("0-3", cx)
     });
-    let ip = r"\b\d{1,3}(\.\d{1,3}){3}\b";
     assert_eq!(
         patterns(&highlight_rules(&workspace, cx)),
         ["ERROR", "WARN", ip]
@@ -837,7 +1123,7 @@ async fn highlight_rules_are_edited_in_place_on_their_page(cx: &mut TestAppConte
         assert!(window.find("highlight-preview").visible());
     });
 
-    // Off until turned on: the examples color nothing before.
+    // Off until turned on: the rules color nothing before.
     let colored = |cx: &mut TestAppContext| {
         cx.update(|cx| !TerminalHighlights::current(cx).spans("ERROR").is_empty())
     };
@@ -1002,6 +1288,19 @@ fn the_interface_language_changes_the_window_at_once(cx: &mut TestAppContext) {
         assert_eq!(
             window.find("host-search").label(),
             Some("Search hosts or groups")
+        );
+    })
+    .unwrap();
+
+    choose(InterfaceLanguage::Japanese, cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("settings-tab").label(), Some("設定"));
+        assert_eq!(window.find("show-hosts").label(), Some("ホスト"));
+        assert_eq!(appearance_dropdown(window, 0).as_deref(), Some("日本語"));
+        assert_eq!(
+            appearance_dropdown(window, 1).as_deref(),
+            Some("システムに合わせる")
         );
     })
     .unwrap();

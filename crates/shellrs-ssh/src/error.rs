@@ -392,6 +392,18 @@ pub enum RouteFailure {
     ProxyUnreachable { host: String, port: u16 },
     /// The proxy answered other than with a tunnel.
     Proxy,
+    /// The proxy command could not be started.
+    ProxyCommand,
+    /// The proxy command ended while the connection over it was being made:
+    /// its exit code (none when a signal ended it) and the last lines it
+    /// wrote to stderr, as it wrote them.
+    ProxyCommandExited { code: Option<i32>, output: String },
+    /// The host or user that the token `token` (`h`, `n` or `r`) stands for
+    /// would not be one word to the shell, so the command is not run.
+    ProxyCommandUnsafe { token: char },
+    /// This platform runs no proxy commands (phones), or this connection
+    /// does not take one (Telnet).
+    ProxyCommandUnsupported,
 }
 
 /// Why a jump host could not open the way onward.
@@ -429,6 +441,21 @@ impl fmt::Display for RouteFailure {
                 write!(f, "couldn't connect to the proxy at {host}:{port}")
             }
             Self::Proxy => f.write_str("the proxy"),
+            Self::ProxyCommand => f.write_str("the proxy command"),
+            Self::ProxyCommandExited { code, output } => {
+                match code {
+                    Some(code) => write!(f, "the proxy command exited with code {code}")?,
+                    None => f.write_str("the proxy command was ended")?,
+                }
+                if !output.is_empty() {
+                    write!(f, ": {output}")?;
+                }
+                Ok(())
+            }
+            Self::ProxyCommandUnsafe { token } => {
+                write!(f, "%{token} in the proxy command isn't a plain name")
+            }
+            Self::ProxyCommandUnsupported => f.write_str("proxy commands aren't supported here"),
         }
     }
 }
@@ -492,6 +519,8 @@ pub enum ChannelError {
     ExecSendFailed,
     ExecRefused,
     ExecTimeout,
+    /// The connection went away before the command said how it ended.
+    ExecLost,
     SftpRefused,
     SftpTimeout,
     /// A bastion host's link carries the shell and nothing else.
@@ -511,6 +540,7 @@ impl fmt::Display for ChannelError {
             Self::ExecSendFailed => "couldn't send the command",
             Self::ExecRefused => "the server refused to run the command",
             Self::ExecTimeout => "the command timed out",
+            Self::ExecLost => "the connection closed before the command finished",
             Self::SftpRefused => "the server doesn't offer SFTP",
             Self::SftpTimeout => "opening SFTP timed out",
             Self::ShellOnly => "this connection carries the shell only",

@@ -1,7 +1,9 @@
 //! 终端: shared terminal emulation, transports and Dock panels.
 
+mod background;
 mod box_drawing;
 mod broadcast;
+mod charset;
 mod directory;
 mod directory_setup;
 mod encoding;
@@ -9,6 +11,7 @@ mod engine;
 mod environment;
 mod exec;
 mod font;
+mod held_keys;
 mod highlight;
 mod input;
 mod kept_output;
@@ -16,20 +19,27 @@ mod links;
 mod local_pty;
 mod local_shell;
 mod local_terminal_panel;
+mod login_commands;
 mod model;
 mod mouse;
 mod notices;
+mod plain_text;
 mod powerline;
+mod recording;
 mod run;
 mod scrollbar;
 mod search;
+mod send;
 mod terminal_panel;
 mod terminal_view;
 mod theme;
 mod transport;
+mod xmodem;
 mod zmodem;
 
+pub use background::{BackgroundImage, TerminalBackground};
 pub(crate) use broadcast::BroadcastSelection;
+pub use charset::in_charset;
 pub use directory::ReportedDirectory;
 pub use directory_setup::{
     FollowCheck, FollowSetup, check_command as directory_check_command,
@@ -39,24 +49,31 @@ pub use directory_setup::{
 pub use encoding::TerminalEncoding;
 pub use engine::{TerminalCell, TerminalEngine, TerminalEvent, TerminalSnapshot};
 pub(crate) use environment::strip_launcher_vars;
-pub use exec::{ExecTarget, exec_answer};
+pub use exec::{ExecTarget, exec_answer, exec_output};
 pub use font::{
     DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, FONT_SIZE_RANGE, LINE_HEIGHT_RANGE, TerminalFont,
     TerminalFontPreview, is_font_installed, monospace_font_families,
 };
 pub use highlight::{
-    HighlightColor, HighlightRule, HighlightSet, PatternError, TerminalHighlights, default_rules,
+    HighlightColor, HighlightRule, HighlightSet, PatternError, TerminalHighlights,
+    are_former_examples, default_rules,
 };
-pub use input::{TerminalInput, TerminalInputEvent};
+pub use input::{TerminalInput, TerminalInputEvent, character_count};
 pub use kept_output::KEPT_LINES;
 pub use local_pty::LocalPtyTransportProvider;
-pub use local_shell::{LocalLaunch, LocalShell, default_shell_name, installed_shells, quote_word};
+pub use local_shell::{
+    LocalLaunch, LocalShell, command_words, default_shell_name, installed_shells, quote_word,
+    typed_paths,
+};
 pub use local_terminal_panel::{LocalTerminalPanel, LocalTerminalPanelEvent, SavedName};
+pub use login_commands::typing_on_login;
 pub use model::{
-    LocalTerminalId, RemoteTerminalId, RightClick, TerminalCursorStyle, TerminalInteraction,
+    ClickAction, LocalTerminalId, RemoteTerminalId, TerminalCursorStyle, TerminalInteraction,
     TerminalLifecycle, TerminalSize, TerminalStatus,
 };
 pub use notices::TerminalNotice;
+pub use plain_text::TerminalText;
+pub use recording::{RecordingOutcome, recording_file_name};
 pub use run::{
     BusyReason, RunContext, RunEvent, RunFailure, RunHandle, RunProgress, RunShell, RunTiming,
     TerminalRun,
@@ -72,14 +89,16 @@ pub use terminal_view::{
 pub use theme::{TerminalColors, TerminalTheme};
 pub(crate) use transport::send_event;
 pub use transport::{
-    ChannelStream, ExecRequest, ExecResult, FixedLocalTerminalTransportProvider,
+    BackgroundCommand, ChannelStream, ExecChannelRequest, ExecEnd, ExecLimits, ExecOutcome,
+    ExecOutput, ExecRequest, ExecResult, FixedLocalTerminalTransportProvider,
     FixedRemoteTerminalTransportProvider, FixedSerialTerminalTransportProvider,
-    FixedTelnetTerminalTransportProvider, HostTerminalTransports, LocalTerminalTransportProvider,
-    RemoteTerminalTransportProvider, SerialTerminalTransportProvider, SftpChannel,
-    SftpChannelRequest, SharedLocalTerminalTransportProvider,
-    SharedRemoteTerminalTransportProvider, SharedSerialTerminalTransportProvider,
-    SharedTelnetTerminalTransportProvider, SharedTerminalTransportFactory,
-    TelnetTerminalTransportProvider, TerminalChannels, TerminalTransport, TerminalTransportCommand,
-    TerminalTransportEvent, TerminalTransportFactory,
+    FixedTelnetTerminalTransportProvider, HostTerminalTransports, KeptBytes,
+    LocalTerminalTransportProvider, RemoteTerminalTransportProvider,
+    SerialTerminalTransportProvider, SftpChannel, SftpChannelRequest,
+    SharedLocalTerminalTransportProvider, SharedRemoteTerminalTransportProvider,
+    SharedSerialTerminalTransportProvider, SharedTelnetTerminalTransportProvider,
+    SharedTerminalTransportFactory, TelnetTerminalTransportProvider, TerminalChannels,
+    TerminalTransport, TerminalTransportCommand, TerminalTransportEvent, TerminalTransportFactory,
 };
-pub use zmodem::{ZmodemDirection, ZmodemReply};
+pub use xmodem::ModemTransfer;
+pub use zmodem::{TransferDirection, ZmodemReply};

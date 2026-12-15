@@ -1,10 +1,11 @@
 use super::{
-    ClickMode, CursorMotion, ExplorerId, FileEntry, FileListing, FileSizeFormat, LoadIntent,
-    NavigationHistory, PreviewKind, Selection, ShowHiddenFiles, child_path,
+    ClickMode, CursorMotion, ExplorerId, ExternalEditor, FileEntry, FileListing, FileSizeFormat,
+    LoadIntent, NavigationHistory, PreviewKind, Selection, ShowHiddenFiles, child_path,
     file_listing::{ListPlaceholder, ListingContext, MenuHit, accept_drops, offer_drop},
     marquee::{self, ListMarquee, MarqueeList},
     pane_menu::{
-        PaneMenuState, bookmark_menu, directory_menu, item_menu, new_menu, size_format_menu,
+        PaneMenuState, TerminalItems, bookmark_menu, directory_menu, item_menu, new_menu,
+        size_format_menu,
     },
     path_ancestors,
 };
@@ -12,17 +13,18 @@ use crate::app::ExplorerDispatch as _;
 use crate::{
     app::{
         CatalogIcon, ExplorerAction, ExplorerCommand, ExplorerShortcut, LOCAL_FILE_LIST_CONTEXT,
-        REMOTE_FILE_LIST_CONTEXT, ToggleDirectoryFollow, ToggleHiddenFiles,
+        REMOTE_FILE_LIST_CONTEXT, ToggleDirectoryFollow, ToggleFrontSyncBrowsing,
+        ToggleHiddenFiles,
     },
     host::{BookmarkSide, ConnectionState, HostId, HostStore},
     i18n::{UiLocale, t, tn},
     sftp::{DirectoryListing, Place, SharedLocalDirectoryProvider},
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _, DropdownButton},
     h_flex,
-    menu::{ContextMenuExt as _, DropdownMenu as _},
+    menu::DropdownMenu as _,
     searchable_list::{SearchableGroup, SearchableListItem, SearchableVec},
     select::{Select, SelectEvent, SelectState},
     separator::Separator,
@@ -45,6 +47,14 @@ const SLOW_LOAD: std::time::Duration = std::time::Duration::from_millis(300);
 pub enum FilePaneEvent {
     /// The pane's `problem` appeared, changed or went away.
     ProblemChanged,
+    /// The load `request_id` that started in `from` has ended: in `path`
+    /// now, or failed with the error. 同步浏览 follows what it shows.
+    Loaded {
+        request_id: u64,
+        intent: LoadIntent,
+        from: String,
+        path: Result<String, String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +201,9 @@ pub struct FilePane {
     /// list is an empty directory.
     listed: bool,
     connection: ConnectionState,
+    /// What the server said before the login, shown under 正在连接 SFTP…
+    /// while it connects: a notice, or the link it waits on (issue #212).
+    banner: Option<SharedString>,
     transfer_enabled: bool,
     /// The right sidebar's remote pane: a narrow list, no 目录列表 or 查找,
     /// an upload button of its own (no local pane to upload from), and what
@@ -200,6 +213,15 @@ pub struct FilePane {
     /// 目录跟随, shown at the end of the status line: only the sidebar's
     /// remote pane has it, on or off.
     follow: Option<bool>,
+    /// 同步浏览, a switch on both panes of an SFTP tab, on or off; the
+    /// sidebar has none.
+    sync_browsing: Option<bool>,
+    /// The local terminal's 文件: this computer's folders alone, with no
+    /// other side to transfer to and no host to keep bookmarks for.
+    alone: bool,
+    /// A remote pane on a Windows host: its folders are no place for a
+    /// `cd` typed for a Unix shell, so the menus offer no terminal.
+    windows_host: bool,
     /// A file operation on this pane is running.
     busy: bool,
     store: Entity<HostStore>,
@@ -297,9 +319,13 @@ impl FilePane {
             } else {
                 ConnectionState::Connecting
             },
+            banner: None,
             transfer_enabled: false,
             compact: false,
             follow: None,
+            sync_browsing: None,
+            alone: false,
+            windows_host: false,
             busy: false,
             store,
             dispatch,
@@ -410,6 +436,22 @@ impl FilePane {
     pub fn child_path_of(&self, name: &str) -> String {
         child_path(&self.path, name, self.is_remote())
     }
+    /// A row's full path, as 复制路径 copies it: `..`'s is the folder above.
+    pub fn entry_path(&self, entry: &FileEntry) -> String {
+        if entry.is_parent() {
+            self.parent_path()
+        } else {
+            self.child_path_of(&entry.name)
+        }
+    }
+    /// Where opening `entry` goes: a Windows shortcut's target, else the
+    /// item itself.
+    pub fn open_path_of(&self, entry: &FileEntry) -> String {
+        entry.target_path.as_ref().map_or_else(
+            || self.child_path_of(&entry.name),
+            |target| target.to_string(),
+        )
+    }
     pub fn parent_path(&self) -> String {
         if self.side == PaneSide::Local {
             PathBuf::from(&self.path)
@@ -455,6 +497,28 @@ impl FilePane {
         self.sync_listing(cx);
         cx.notify();
     }
+    /// Show `banner` below what the server said before it, if anything:
+    /// a jump host's, then the host's.
+    pub fn add_banner(&mut self, banner: &str, cx: &mut Context<Self>) {
+        self.banner = Some(match &self.banner {
+            Some(before) => format!("{before}\n\n{banner}").into(),
+            None => banner.to_string().into(),
+        });
+        self.sync_listing(cx);
+    }
+    /// Forget what the server said, as a new connection starts.
+    pub fn clear_banner(&mut self, cx: &mut Context<Self>) {
+        if self.banner.take().is_some() {
+            self.sync_listing(cx);
+        }
+    }
+    /// 同步浏览 as the tab has it, for the switch in the toolbar.
+    pub fn set_sync_browsing(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.sync_browsing != Some(on) {
+            self.sync_browsing = Some(on);
+            cx.notify();
+        }
+    }
     pub fn set_current(&mut self, current: bool, cx: &mut Context<Self>) {
         if self.current != current {
             self.current = current;
@@ -495,6 +559,19 @@ impl FilePane {
         });
         cx.notify();
     }
+    /// A pane of a Windows host's; see `windows_host`.
+    pub(super) fn set_windows_host(&mut self) {
+        self.windows_host = true;
+    }
+    /// The local terminal's 文件; see `alone`.
+    pub(super) fn is_alone(&self) -> bool {
+        self.alone
+    }
+    /// Be the local terminal's 文件; see `alone`.
+    pub(super) fn set_alone(&mut self, cx: &mut Context<Self>) {
+        self.alone = true;
+        self.set_compact(cx);
+    }
     /// Show 目录跟随 in the status line, on or off.
     pub(super) fn set_follow(&mut self, follow: bool, cx: &mut Context<Self>) {
         self.follow = Some(follow);
@@ -511,6 +588,7 @@ impl FilePane {
             menu_hit: self.menu_hit.clone(),
             geometry: self.marquee.geometry.clone(),
             placeholder: self.placeholder(self.table.read(cx).delegate().hidden_count()),
+            banner: self.banner.clone(),
         };
         self.table.update(cx, |table, cx| {
             table.delegate_mut().configure(context);
@@ -774,6 +852,17 @@ impl FilePane {
         }
         self.finish_loading();
         let pending = self.pending.take();
+        if let Some((intent, from)) = &pending {
+            cx.emit(FilePaneEvent::Loaded {
+                request_id,
+                intent: *intent,
+                from: from.clone(),
+                path: result
+                    .as_ref()
+                    .map(|listing| listing.path().to_string())
+                    .map_err(Clone::clone),
+            });
+        }
         match result {
             Ok(listing) => {
                 if let Some((intent, from)) = pending {
@@ -850,6 +939,7 @@ impl FilePane {
             select.set_selected_value(&current, window, cx);
         });
     }
+    /// Read a local directory; returns the load's request id.
     pub fn load_local(
         &mut self,
         path: String,
@@ -857,14 +947,44 @@ impl FilePane {
         provider: SharedLocalDirectoryProvider,
         window: &mut Window,
         cx: &mut Context<Self>,
+    ) -> u64 {
+        self.load_local_or(path, None, intent, provider, window, cx)
+    }
+    /// The first load of a tab's local side: the folder the settings name
+    /// (`~` and relative paths go from home), or home when they name none
+    /// or it cannot be read, such as one on a drive that is unplugged.
+    pub fn load_local_start(
+        &mut self,
+        start: Option<String>,
+        provider: SharedLocalDirectoryProvider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
+        let home = self.home.clone();
+        let (path, otherwise) = match start {
+            Some(start) => (self.expanded_path(&start), Some(home)),
+            None => (home, None),
+        };
+        self.load_local_or(path, otherwise, LoadIntent::Reload, provider, window, cx);
+    }
+    fn load_local_or(
+        &mut self,
+        path: String,
+        otherwise: Option<String>,
+        intent: LoadIntent,
+        provider: SharedLocalDirectoryProvider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let id = self.begin_load(intent, cx);
         self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
             let (result, places) = cx
                 .background_spawn(async move {
-                    let result = provider
-                        .list(&PathBuf::from(path))
-                        .map_err(|e| t!("explorer.list.read_failed", error = e).to_string());
+                    let result = match (provider.list(&PathBuf::from(path)), otherwise) {
+                        (Err(_), Some(otherwise)) => provider.list(&PathBuf::from(otherwise)),
+                        (result, _) => result,
+                    }
+                    .map_err(|e| t!("explorer.list.read_failed", error = e).to_string());
                     let places = provider
                         .places()
                         .into_iter()
@@ -878,24 +998,32 @@ impl FilePane {
                 this.apply_listing(id, result, window, cx)
             });
         }));
+        id
     }
     /// What the menus show, read when a menu opens.
     pub(super) fn menu_state(&self, cx: &App) -> PaneMenuState {
-        let targets = self.selected_names(cx);
-        let entries = self.selected_entries(cx);
+        let mut targets = self.selected_names(cx);
+        let mut entries = self.selected_entries(cx);
+        // An item whose name cannot be read is only to be seen: nothing in
+        // the menu acts on a selection with one.
+        if entries.iter().any(FileEntry::is_unreadable) {
+            targets.clear();
+            entries.clear();
+        }
         PaneMenuState {
             remote: self.is_remote(),
             explorer: self.explorer,
             edits_file: match entries.as_slice() {
-                [entry] if !entry.is_dir() && !entry.is_parent() => {
-                    Some(self.child_path_of(&entry.name))
-                }
+                [entry] if !entry.is_dir() && !entry.is_parent() => Some(self.open_path_of(entry)),
                 _ => None,
             },
             preview_kind: match entries.as_slice() {
-                [entry] if !entry.is_dir() && !entry.is_parent() => PreviewKind::of(&entry.name),
+                [entry] if !entry.is_dir() && !entry.is_parent() => {
+                    PreviewKind::of(entry.opened_name())
+                }
                 _ => None,
             },
+            external_editor: ExternalEditor::current(cx).command.is_some(),
             targets,
             can_go_up: self.parent_path() != self.path,
             can_go_home: !self.home.is_empty() && self.home != self.path,
@@ -907,6 +1035,25 @@ impl FilePane {
             can_transfer: self.transfer_enabled,
             show_hidden: ShowHiddenFiles::get(self.side, cx),
             finds: self.is_remote() && !self.compact,
+            alone: self.alone,
+            terminal: if self.windows_host {
+                TerminalItems::Unavailable
+            } else if self.alone {
+                TerminalItems::InsertOnly
+            } else if self.compact {
+                TerminalItems::Beside
+            } else {
+                TerminalItems::NewTab
+            },
+            target_paths: entries.iter().map(|entry| self.entry_path(entry)).collect(),
+            folder: match entries.as_slice() {
+                [entry] if entry.is_parent() => Some(self.parent_path()),
+                [entry] if entry.is_dir() => Some(self.open_path_of(entry)),
+                _ => None,
+            },
+            link: self.is_remote()
+                && matches!(entries.as_slice(), [entry] if entry.is_link() && entry.target.is_some()),
+            parent_selected: entries.iter().any(FileEntry::is_parent),
         }
     }
 }
@@ -1016,25 +1163,28 @@ impl Render for FilePane {
                 )
             })
             // WinSCP's 打开目录/书签 button; its menu jumps straight to a
-            // bookmark.
-            .child({
+            // bookmark. With no host there are none: the path label opens
+            // 打开目录 instead.
+            .when(!self.alone, |row| {
                 let menu = state.clone();
-                DropdownButton::new("bookmarks-menu")
-                    .ghost()
-                    .small()
-                    .button(
-                        tool(
-                            "bookmarks",
-                            Icon::new(CatalogIcon::Bookmark),
-                            t!("explorer.command.open_directory"),
-                            ExplorerCommand::OpenDirectory { remote },
+                row.child(
+                    DropdownButton::new("bookmarks-menu")
+                        .ghost()
+                        .small()
+                        .button(
+                            tool(
+                                "bookmarks",
+                                Icon::new(CatalogIcon::Bookmark),
+                                t!("explorer.command.open_directory"),
+                                ExplorerCommand::OpenDirectory { remote },
+                            )
+                            .disabled(!navigable),
                         )
-                        .disabled(!navigable),
-                    )
-                    .disabled(!navigable)
-                    .dropdown_menu(move |popup, _, _| bookmark_menu(popup, &menu))
+                        .disabled(!navigable)
+                        .dropdown_menu(move |popup, _, _| bookmark_menu(popup, &menu)),
+                )
+                .child(Separator::vertical())
             })
-            .child(Separator::vertical())
             .child(
                 tool(
                     "up",
@@ -1090,6 +1240,36 @@ impl Render for FilePane {
                 )
                 .disabled(!navigable || !state.can_go_forward),
             )
+            // 同步浏览, the same switch on both sides: the other pane goes
+            // along. Lit while on; the tooltip is what a click does.
+            .when_some(self.sync_browsing, |row, on| {
+                let dispatch = self.dispatch.clone();
+                let tip = if on {
+                    t!("explorer.sync_browsing.turn_off")
+                } else {
+                    t!("explorer.sync_browsing.turn_on")
+                };
+                row.child(
+                    Button::new("sync-browsing")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(CatalogIcon::Link))
+                        .selected(on)
+                        .toggled(on)
+                        .accessibility_label(t!("explorer.sync_browsing.name"))
+                        .tooltip_with_action(tip, &ToggleFrontSyncBrowsing, None)
+                        .on_click(move |_, window, cx| {
+                            dispatch.dispatch_explorer_action(
+                                &ExplorerAction::new(
+                                    sid,
+                                    ExplorerCommand::SyncBrowsing { on: !on },
+                                ),
+                                window,
+                                cx,
+                            )
+                        }),
+                )
+            })
             .child(Separator::vertical())
             // This side's switch, for every SFTP tab. The icon is how things
             // are, an open eye while hidden files show; the tooltip is what a
@@ -1180,7 +1360,7 @@ impl Render for FilePane {
                 .into_any_element()
         };
         // With no local pane beside it, the sidebar picks what to upload.
-        let choose = self.compact.then(|| {
+        let choose = (self.compact && remote).then(|| {
             let dispatch = self.dispatch.clone();
             Button::new("choose-files")
                 .ghost()
@@ -1197,10 +1377,11 @@ impl Render for FilePane {
                     )
                 })
         });
+        // Alone, there is nowhere to transfer to.
+        let transfer = (!self.alone).then(|| [transfer, Separator::vertical().into_any_element()]);
         let operations = toolbar()
             .children(choose)
-            .child(transfer)
-            .child(Separator::vertical())
+            .children(transfer.into_iter().flatten())
             .child(
                 tool(
                     "delete",
@@ -1240,99 +1421,95 @@ impl Render for FilePane {
                     .disabled(!state.can_modify)
                     .dropdown_menu(move |popup, _, _| new_menu(popup, &menu))
             });
+        let navigation = frame(navigation);
+        let operations = frame(operations);
         let pane = cx.entity().downgrade();
         let menu_hit = self.menu_hit.clone();
+        // One menu for rows, column titles and empty space, on the list,
+        // not on its rows: see `HostPanel` for why menus stay off virtual
+        // rows.
+        let list = marquee::list_menu(
+            // Names and titles say so as a press goes down to them; what
+            // is left is empty space, as in WinSCP. A drag from there
+            // draws a selection rectangle, from where the press was; a
+            // click there, or a right-click, clears the selection.
+            marquee::select_area(
+                div()
+                    .id(("file-list", u64::from(remote)))
+                    .flex_1()
+                    .min_h_0()
+                    .key_context(context),
+                self,
+                cx,
+            )
+            // The right-click handlers of rows and column titles record
+            // the hit after this capture-phase reset, so empty space
+            // finds none.
+            .capture_any_mouse_down({
+                let menu_hit = menu_hit.clone();
+                move |event, _, _| {
+                    if event.button == MouseButton::Right {
+                        *menu_hit.borrow_mut() = None;
+                    }
+                }
+            })
+            // Files dropped on the list itself go to its directory.
+            .when(remote, |this| {
+                this.drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().muted))
+            })
+            .when(self.transfer_enabled, |this| {
+                if remote {
+                    offer_drop::<PathBuf>(this)
+                } else {
+                    offer_drop::<String>(this)
+                }
+            })
+            .map(|this| {
+                accept_drops(
+                    this,
+                    self.side,
+                    self.transfer_enabled,
+                    self.dispatch.clone(),
+                    sid,
+                    self.path.clone(),
+                )
+            })
+            .child(
+                DataTable::new(&self.table)
+                    .stripe(false)
+                    .bordered(false)
+                    .small(),
+            )
+            .child(self.marquee.canvas())
+            .children(self.marquee.rectangle(cx)),
+            cx,
+            move |menu, window, cx| {
+                let Some(state) = pane.upgrade().map(|pane| pane.read(cx).menu_state(cx)) else {
+                    return menu;
+                };
+                let hit = menu_hit.borrow().clone();
+                match hit {
+                    Some(MenuHit::Item(_)) => item_menu(menu, &state),
+                    Some(MenuHit::Column(key)) if key.as_ref() == "size" => {
+                        let current = cx.try_global::<FileSizeFormat>().copied();
+                        size_format_menu(menu, current.unwrap_or_default())
+                    }
+                    // Other titles have nothing to offer; an empty
+                    // menu does not open.
+                    Some(MenuHit::Column(_)) => menu,
+                    None => directory_menu(menu, &state, window, cx),
+                }
+            },
+        );
         v_flex()
             .id((self.side.pane_id(), sid.0))
             .test_support()
             .size_full()
             .min_w_0()
-            .child(frame(navigation))
-            .child(frame(operations))
+            .child(navigation)
+            .child(operations)
             .child(self.render_path_label(window, cx))
-            .child(
-                // Names and titles say so as a press bubbles up; what is
-                // left is empty space, as in WinSCP. A drag from there draws
-                // a selection rectangle, from where the press was; a click
-                // there, or a right-click, clears the selection.
-                marquee::select_area(
-                    div()
-                        .id(("file-list", u64::from(remote)))
-                        .flex_1()
-                        .min_h_0()
-                        .key_context(context),
-                    self,
-                    cx,
-                )
-                // The right-click handlers of rows and column titles record
-                // the hit after this capture-phase reset, so empty space
-                // finds none.
-                .capture_any_mouse_down({
-                    let menu_hit = menu_hit.clone();
-                    move |event, _, _| {
-                        if event.button == MouseButton::Right {
-                            *menu_hit.borrow_mut() = None;
-                        }
-                    }
-                })
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|pane, event: &MouseDownEvent, _, cx| {
-                        marquee::press_empty(pane, event.modifiers, cx)
-                    }),
-                )
-                // Files dropped on the list itself go to its directory.
-                .when(remote, |this| {
-                    this.drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().muted))
-                })
-                .when(self.transfer_enabled, |this| {
-                    if remote {
-                        offer_drop::<PathBuf>(this)
-                    } else {
-                        offer_drop::<String>(this)
-                    }
-                })
-                .map(|this| {
-                    accept_drops(
-                        this,
-                        self.side,
-                        self.transfer_enabled,
-                        self.dispatch.clone(),
-                        sid,
-                        self.path.clone(),
-                    )
-                })
-                // One menu for rows, column titles and empty space, on the
-                // container: see `HostPanel` for why menus stay off
-                // virtual rows. Two menus would also both open, since a
-                // menu does not stop the click reaching the one around it.
-                .context_menu(move |menu, window, cx| {
-                    let Some(state) = pane.upgrade().map(|pane| pane.read(cx).menu_state(cx))
-                    else {
-                        return menu;
-                    };
-                    let hit = menu_hit.borrow().clone();
-                    match hit {
-                        Some(MenuHit::Item(_)) => item_menu(menu, &state),
-                        Some(MenuHit::Column(key)) if key.as_ref() == "size" => {
-                            let current = cx.try_global::<FileSizeFormat>().copied();
-                            size_format_menu(menu, current.unwrap_or_default())
-                        }
-                        // Other titles have nothing to offer; an empty
-                        // menu does not open.
-                        Some(MenuHit::Column(_)) => menu,
-                        None => directory_menu(menu, &state, window, cx),
-                    }
-                })
-                .child(
-                    DataTable::new(&self.table)
-                        .stripe(false)
-                        .bordered(false)
-                        .small(),
-                )
-                .child(self.marquee.canvas())
-                .children(self.marquee.rectangle(cx)),
-            )
+            .child(list)
             .child(self.render_status(file_count, selected, cx))
     }
 }

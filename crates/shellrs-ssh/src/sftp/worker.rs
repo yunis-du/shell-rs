@@ -151,10 +151,16 @@ impl SftpWorker {
         let (answers_tx, answers) = async_channel::unbounded();
         let (operations_tx, operations) = async_channel::bounded(1);
         let prompt_events = events.clone();
-        let prompts = Arc::new(SshPrompts::new(
-            Arc::new(move |p| prompt_events.try_send(EngineEvent::Prompt(p))),
-            shutdown.clone(),
-        ));
+        let log_events = events.clone();
+        let prompts = Arc::new(
+            SshPrompts::new(
+                Arc::new(move |p| prompt_events.try_send(EngineEvent::Prompt(p))),
+                shutdown.clone(),
+            )
+            .logging(Arc::new(move |entry| {
+                log_events.try_send(EngineEvent::Log(entry));
+            })),
+        );
         let client: Arc<RwLock<Option<Arc<SftpClient>>>> = Arc::new(RwLock::new(None));
         let busy = Arc::new(AtomicBool::new(false));
         let router = {
@@ -232,6 +238,26 @@ impl SftpWorker {
                                     .await;
                             });
                         }
+                        SftpCommand::Resolve { request_id, path } => {
+                            let shared = client.clone();
+                            let connected = client.read().await.clone();
+                            let events = events.clone();
+                            tokio::spawn(async move {
+                                let result = match connected {
+                                    Some(connected) => match connected.canonicalize(&path).await {
+                                        Ok(path) => Ok(path),
+                                        Err(error) => {
+                                            drop_broken(&shared, &connected, &events, &error).await;
+                                            Err(error.into())
+                                        }
+                                    },
+                                    None => Err(not_connected()),
+                                };
+                                let _ = events
+                                    .send(EngineEvent::Resolved { request_id, result })
+                                    .await;
+                            });
+                        }
                         SftpCommand::ReadFile { request_id, path } => {
                             let shared = client.clone();
                             let connected = client.read().await.clone();
@@ -299,6 +325,67 @@ impl SftpWorker {
                                         connected.as_ref(),
                                         &path,
                                         bytes,
+                                        expected,
+                                    )
+                                    .await
+                                    {
+                                        Ok(stamp) => Ok(stamp),
+                                        Err(error) => {
+                                            drop_broken(&shared, &connected, &events, &error).await;
+                                            Err(SaveFailure::from_error(error, |why| why))
+                                        }
+                                    },
+                                    None => Err(SaveFailure::Failed(not_connected())),
+                                };
+                                let _ = events
+                                    .send(EngineEvent::FileWritten { request_id, result })
+                                    .await;
+                            });
+                        }
+                        SftpCommand::FetchFile {
+                            request_id,
+                            path,
+                            local,
+                        } => {
+                            let shared = client.clone();
+                            let connected = client.read().await.clone();
+                            let events = events.clone();
+                            tokio::spawn(async move {
+                                let result = match connected {
+                                    Some(connected) => {
+                                        match edit::fetch_to_file(connected.as_ref(), &path, &local)
+                                            .await
+                                        {
+                                            Ok(stamp) => Ok(stamp),
+                                            Err(error) => {
+                                                drop_broken(&shared, &connected, &events, &error)
+                                                    .await;
+                                                Err(ReadFailure::from_error(error, |why| why))
+                                            }
+                                        }
+                                    }
+                                    None => Err(ReadFailure::Failed(not_connected())),
+                                };
+                                let _ = events
+                                    .send(EngineEvent::FileFetched { request_id, result })
+                                    .await;
+                            });
+                        }
+                        SftpCommand::WriteFileFrom {
+                            request_id,
+                            path,
+                            local,
+                            expected,
+                        } => {
+                            let shared = client.clone();
+                            let connected = client.read().await.clone();
+                            let events = events.clone();
+                            tokio::spawn(async move {
+                                let result = match connected {
+                                    Some(connected) => match edit::write_file_in_place(
+                                        connected.as_ref(),
+                                        &path,
+                                        &local,
                                         expected,
                                     )
                                     .await

@@ -209,7 +209,7 @@ async fn the_queue_scrolls_to_a_batch_as_it_is_added(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn sftp_transfers_wait_their_turn_in_the_queue(cx: &mut TestAppContext) {
     use shellrs::app::{ExplorerAction, ExplorerCommand};
-    use shellrs::sftp::{TransferPhase, TransferProgress};
+    use shellrs::sftp::{FileProgress, TransferPhase, TransferProgress};
     let provider = Arc::new(FakeSftpProvider::default());
     let (handle, _) = open_workspace_with_sftp(cx, provider.clone());
     open_test_explorer(cx, handle).await;
@@ -284,10 +284,12 @@ async fn sftp_transfers_wait_their_turn_in_the_queue(cx: &mut TestAppContext) {
         [std::path::PathBuf::from("/local/tester/文件 乙.txt")]
     );
 
-    // Its file in flight gets a row and a bar of its own.
+    let file_row = |source: &str| ElementId::Name(format!("queue-file:{source}").into());
+    let file_status = |source: &str| ElementId::Name(format!("queue-file-status:{source}").into());
+    // A batch of one file is that file: no second row saying the same.
     send(SftpEvent::Progress(
         TransferProgress::new(TransferPhase::Transferring)
-            .with_bytes(512, 1024)
+            .with_bytes(256, 1024)
             .with_current(
                 "/local/tester/文件 乙.txt",
                 "/home/tester/文件 乙.txt",
@@ -295,15 +297,44 @@ async fn sftp_transfers_wait_their_turn_in_the_queue(cx: &mut TestAppContext) {
                 1024,
             ),
     ));
+    wait_for_head_status(cx, handle, "25%").await;
+    assert_eq!(label(cx, file_row("/local/tester/文件 乙.txt")), None);
+
+    // Each file in flight gets a row and a bar of its own, the one going
+    // longest first.
+    send(SftpEvent::Progress(
+        TransferProgress::new(TransferPhase::Transferring)
+            .with_bytes(512, 1024)
+            .with_files(vec![
+                FileProgress::new(
+                    "/local/tester/文件 乙.txt",
+                    "/home/tester/文件 乙.txt",
+                    256,
+                    1024,
+                ),
+                FileProgress::new("/local/tester/丙.txt", "/home/tester/丙.txt", 768, 1024),
+            ]),
+    ));
     wait_for_head_status(cx, handle, "50%").await;
     assert_eq!(
-        label(cx, ("queue-file", 2u64).into()).as_deref(),
+        label(cx, file_row("/local/tester/文件 乙.txt")).as_deref(),
         Some("/local/tester/文件 乙.txt")
     );
     assert_eq!(
-        label(cx, ("queue-file-status", 2u64).into()).as_deref(),
+        label(cx, file_status("/local/tester/文件 乙.txt")).as_deref(),
         Some("25%")
     );
+    assert_eq!(
+        label(cx, file_status("/local/tester/丙.txt")).as_deref(),
+        Some("75%")
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let first = window.find(file_row("/local/tester/文件 乙.txt")).bounds();
+        let second = window.find(file_row("/local/tester/丙.txt")).bounds();
+        assert!(first.bottom() <= second.top(), "{first:?} {second:?}");
+    })
+    .unwrap();
 
     // Cleared once done, and the queue goes away with its last row.
     let clear = |cx: &mut TestAppContext| {
@@ -403,6 +434,69 @@ async fn sftp_native_picker_and_external_drop_share_confirmation(cx: &mut TestAp
             window.find("upload-target").value(),
             Some("/home/tester/目录")
         );
+    })
+    .unwrap();
+}
+
+/// Files copied in File Explorer, Finder or an IDE paste into the remote
+/// folder: they upload as if dropped there (issue #129).
+#[gpui_kit::test]
+async fn files_copied_elsewhere_paste_into_the_remote_folder(cx: &mut TestAppContext) {
+    let provider = Arc::new(FakeSftpProvider::default());
+    let (handle, _) = open_workspace_with_sftp(cx, provider);
+    open_test_explorer(cx, handle).await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window
+            .within(("remote-pane", SFTP_TAB))
+            .click("name:文件 甲.txt", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Only text: nothing to upload, and the user is told so.
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("/tmp/甲".into())));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-v", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("upload-confirm").is_none());
+        assert_eq!(window.notifications(cx).len(), 1);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        cx.write_to_clipboard(ClipboardItem::from(
+            gpui_kit::ClipboardEntry::ExternalPaths(gpui_kit::ExternalPaths(
+                vec![
+                    std::path::PathBuf::from("/tmp/甲"),
+                    std::path::PathBuf::from("/tmp/目录"),
+                ]
+                .into(),
+            )),
+        ))
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-v", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("upload-confirm").visible());
+        assert_eq!(window.find("upload-target").value(), Some("/home/tester"));
+        for path in ["/tmp/甲", "/tmp/目录"] {
+            assert!(
+                window
+                    .try_find(ElementId::Name(format!("source:{path}").into()))
+                    .is_some(),
+                "{path}"
+            );
+        }
     })
     .unwrap();
 }
@@ -588,7 +682,7 @@ async fn sftp_dragging_remote_rows_to_a_local_directory_asks_to_download(cx: &mu
             window,
             ("remote-pane", SFTP_TAB),
             "name:文件 甲.txt",
-            gpui_kit::Modifiers::secondary_key(),
+            gpui_kit::Modifiers::secondary_key(cx),
             cx,
         )
     })
@@ -676,4 +770,264 @@ async fn sftp_a_file_drag_shows_its_preview_only_over_the_other_pane(cx: &mut Te
         assert!(window.try_find("upload-confirm").is_none());
     })
     .unwrap();
+}
+
+async fn wait_for_entry_status(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    entry: u64,
+    status: &'static str,
+) {
+    cx.wait_for(handle.into(), Duration::from_secs(2), move |window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(("queue-entry", entry))
+            .is_some_and(|row| row.label() == Some(status))
+    })
+    .await;
+}
+
+/// The SFTP tab and the queue's header show where the transfers stand, and
+/// how the latest run went, without the tab in front or the list scrolled
+/// (issue #133). The tab drops the result once the user has seen it.
+#[gpui_kit::test]
+async fn sftp_shows_transfer_status_indicators_on_tab_and_queue_header(cx: &mut TestAppContext) {
+    use shellrs::app::{ExplorerAction, ExplorerCommand};
+    use shellrs::sftp::{TransferDetail, TransferPhase, TransferProgress};
+
+    let provider = Arc::new(FakeSftpProvider::default());
+    let (handle, _) = open_workspace_with_sftp(cx, provider.clone());
+    open_test_explorer(cx, handle).await;
+    // Focus events only reach an active window.
+    cx.update_window(handle.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+
+    let indicators = |cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let tab = window
+                .try_find(("explorer-tab-transfer", SFTP_TAB))
+                .and_then(|el| el.label().map(str::to_string));
+            let queue = window
+                .try_find(("queue-transfer-indicator", SFTP_TAB))
+                .and_then(|el| el.label().map(str::to_string));
+            (tab, queue)
+        })
+        .unwrap()
+    };
+
+    // No transfers yet: neither indicator is shown.
+    assert_eq!(indicators(cx), (None, None));
+
+    let start_upload = |cx: &mut TestAppContext, name: &str| {
+        let paths = vec![std::path::PathBuf::from(format!("/local/tester/{name}"))];
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(
+                Box::new(ExplorerAction::new(
+                    ExplorerId(SFTP_TAB),
+                    ExplorerCommand::UploadPaths {
+                        paths,
+                        target: "/home/tester".into(),
+                    },
+                )),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("upload-confirm", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    // Start upload -> transferring indicator appears in both places.
+    start_upload(cx, "a.txt");
+    wait_for_head_status(cx, handle, "正在扫描").await;
+    assert_eq!(
+        indicators(cx),
+        (Some("正在传输".into()), Some("正在传输".into()))
+    );
+
+    // Stop upload -> stopped indicator.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("cancel-transfer", cx);
+    })
+    .unwrap();
+    wait_for_head_status(cx, handle, "已停止").await;
+    assert_eq!(
+        indicators(cx),
+        (Some("已停止".into()), Some("已停止".into()))
+    );
+
+    // Resume upload -> transferring again.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("resume-transfer", cx);
+    })
+    .unwrap();
+    wait_for_head_status(cx, handle, "0%").await;
+    assert_eq!(
+        indicators(cx),
+        (Some("正在传输".into()), Some("正在传输".into()))
+    );
+
+    let send = |event: SftpEvent| {
+        provider.events.lock().unwrap()[0]
+            .send_blocking(event)
+            .unwrap()
+    };
+    // The engine ends the batch at the head, cleanly or with `failed`.
+    let finish = |failed: Option<&str>| {
+        let details = failed
+            .map(|path| vec![TransferDetail::failed(path, anyhow::anyhow!("denied"))])
+            .unwrap_or_default();
+        send(SftpEvent::Progress(
+            TransferProgress::new(TransferPhase::Completed).with_details(details),
+        ));
+        send(SftpEvent::Idle);
+        if failed.is_some() {
+            "部分失败（1 项）"
+        } else {
+            "已完成"
+        }
+    };
+
+    // Ended while the user is in the tab: only the header keeps the result.
+    wait_for_entry_status(cx, handle, 1, finish(None)).await;
+    assert_eq!(indicators(cx), (None, Some("传输完成".into())));
+
+    // Ended while the user is elsewhere: the tab shows it too.
+    start_upload(cx, "b.txt");
+    wait_for_head_status(cx, handle, "正在扫描").await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("host-search", cx);
+    })
+    .unwrap();
+    assert_eq!(
+        indicators(cx),
+        (Some("正在传输".into()), Some("正在传输".into()))
+    );
+    wait_for_entry_status(cx, handle, 2, finish(Some("/home/tester/b.txt"))).await;
+    assert_eq!(
+        indicators(cx),
+        (Some("部分失败".into()), Some("部分失败".into()))
+    );
+    // Back in the tab, the result leaves it; the header keeps it.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("remote-path", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(indicators(cx), (None, Some("部分失败".into())));
+
+    // A later run's result replaces the earlier failure.
+    start_upload(cx, "c.txt");
+    wait_for_head_status(cx, handle, "正在扫描").await;
+    wait_for_entry_status(cx, handle, 3, finish(None)).await;
+    assert_eq!(indicators(cx), (None, Some("传输完成".into())));
+
+    // Clearing finished batches removes both indicators.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("clear-finished-transfers", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(indicators(cx), (None, None));
+}
+
+/// The queue opens as tall as it was last dragged: in this tab at once, in
+/// the next tab, and for the next launch; 文件 in the sidebar keeps its own.
+#[gpui_kit::test]
+async fn the_transfer_queue_opens_as_tall_as_it_was_dragged(cx: &mut TestAppContext) {
+    use shellrs::app::{ExplorerAction, ExplorerCommand};
+    use shellrs::explorer::QueueHeights;
+    let provider = Arc::new(FakeSftpProvider::default());
+    let (handle, workspace) = open_workspace_with_sftp(cx, provider.clone());
+    open_test_explorer(cx, handle).await;
+    let enqueue = |cx: &mut TestAppContext, explorer: u64| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(
+                Box::new(ExplorerAction::new(
+                    ExplorerId(explorer),
+                    ExplorerCommand::UploadPaths {
+                        paths: vec!["/local/tester/文件 甲.txt".into()],
+                        target: "/home/tester".into(),
+                    },
+                )),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("upload-confirm", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let queue = |cx: &mut TestAppContext, explorer: u64| {
+        in_frame(cx, handle, |window, _| {
+            window.find(("transfer-queue", explorer)).bounds()
+        })
+    };
+
+    enqueue(cx, SFTP_TAB);
+    let opened = queue(cx, SFTP_TAB);
+    assert!(
+        (opened.size.height - px(QueueHeights::DEFAULT)).abs() < px(1.),
+        "{opened:?}"
+    );
+    // Its top edge, the split's handle, dragged 100 up.
+    in_frame(cx, handle, |window, cx| {
+        let from = point(opened.center().x, opened.top() + px(1.));
+        window.drag(from, point(from.x, from.y - px(100.)), cx);
+    });
+    cx.run_until_parked();
+    let dragged = queue(cx, SFTP_TAB);
+    assert!(
+        (dragged.size.height - px(QueueHeights::DEFAULT + 100.)).abs() < px(3.),
+        "{opened:?} → {dragged:?}"
+    );
+    let saved = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .settings()
+            .read(cx)
+            .settings()
+            .queue_heights
+    });
+    assert_eq!(saved.sidebar, None);
+    assert_eq!(saved.tab, Some(f32::from(dragged.size.height).round()));
+
+    // The next tab's queue opens as tall.
+    const SECOND: u64 = SFTP_TAB + 1;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(OpenExplorer(HostId(DB_01))), cx);
+    })
+    .unwrap();
+    let ws = workspace.clone();
+    cx.wait_for(handle.into(), Duration::from_secs(2), move |window, cx| {
+        window.render_frame(cx);
+        ws.read(cx)
+            .explorer(ExplorerId(SECOND))
+            .is_some_and(|panel| panel.read(cx).connection_state() == ConnectionState::Connected)
+    })
+    .await;
+    enqueue(cx, SECOND);
+    let second = queue(cx, SECOND);
+    assert!(
+        (second.size.height - dragged.size.height).abs() < px(1.),
+        "{dragged:?} → {second:?}"
+    );
 }

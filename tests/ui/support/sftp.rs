@@ -29,6 +29,11 @@ pub struct FakeSftpProvider {
     pub writes: FakeWrites,
     /// The transports made for a terminal's 文件 rather than an SFTP tab.
     pub on_terminal: Arc<Mutex<usize>>,
+    /// What each SFTP tab's own login was given of the typed secrets of the
+    /// tab it was opened from, in order.
+    pub remembered: Arc<Mutex<Vec<RememberedSecrets>>>,
+    /// Folders that are not there until something makes them.
+    pub missing: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl FakeSftpProvider {
@@ -64,7 +69,10 @@ pub fn fake_stamp(bytes: &[u8], modified: u32) -> FileStamp {
 impl SftpTransportProvider for FakeSftpProvider {
     fn create(&self, _: &HostLogin, route: SftpRoute) -> Box<dyn SftpTransport> {
         let terminal = match route {
-            SftpRoute::Login => None,
+            SftpRoute::Login(remembered) => {
+                self.remembered.lock().unwrap().push(remembered);
+                None
+            }
             SftpRoute::Terminal(channels) => {
                 *self.on_terminal.lock().unwrap() += 1;
                 Some(channels)
@@ -81,6 +89,7 @@ impl SftpTransportProvider for FakeSftpProvider {
             files: self.files.clone(),
             reads: self.reads.clone(),
             writes: self.writes.clone(),
+            missing: self.missing.clone(),
             home: if self.slow_home {
                 "/slow"
             } else {
@@ -102,6 +111,7 @@ pub struct FakeSftpTransport {
     pub files: FakeFiles,
     pub reads: Arc<Mutex<Vec<String>>>,
     pub writes: FakeWrites,
+    pub missing: Arc<Mutex<std::collections::HashSet<String>>>,
     pub home: &'static str,
 }
 
@@ -145,10 +155,14 @@ impl SftpTransport for FakeSftpTransport {
                     if path.as_str() == "/slow" {
                         continue;
                     }
+                    let missing = self.missing.lock().unwrap().contains(path.as_str());
                     let result = match path.as_str() {
+                        _ if missing => Err("没有那个文件或目录".into()),
                         "/denied" => Err("权限不足".into()),
                         "/empty" => Ok(DirectoryListing::new("/empty", vec![])),
                         "/dotfiles" => Ok(dotfiles_listing()),
+                        "/gbk" => Ok(gbk_listing()),
+                        "/links" => Ok(links_listing()),
                         // The files put there, as `with_files` gave them.
                         "/pictures" => Ok(files_listing(&self.files, "/pictures")),
                         // A tree to search: the files put under it, and the
@@ -172,6 +186,9 @@ impl SftpTransport for FakeSftpTransport {
                             .unwrap()
                             .insert(path.to_string(), (Vec::new(), 100));
                     }
+                    if let shellrs::sftp::RemoteOperation::CreateDirectories { path } = &operation {
+                        self.missing.lock().unwrap().remove(path.as_str());
+                    }
                     self.operations.lock().unwrap().push(operation);
                     events.send_blocking(SftpEvent::Operated {
                         request_id,
@@ -181,6 +198,15 @@ impl SftpTransport for FakeSftpTransport {
                             Ok(())
                         },
                     })?;
+                }
+                // `/links`' links, as the server's realpath has them.
+                SftpCommand::Resolve { request_id, path } => {
+                    let result = match path.as_str() {
+                        "/links/到目录" => Ok(RemotePath::new("/srv/真实目录")?),
+                        "/links/到文件" => Ok(RemotePath::new("/srv/真实/说明.txt")?),
+                        _ => Err("没有那个文件或目录".into()),
+                    };
+                    events.send_blocking(SftpEvent::Resolved { request_id, result })?;
                 }
                 SftpCommand::ReadFile { request_id, path } => {
                     self.reads.lock().unwrap().push(path.to_string());
@@ -222,22 +248,35 @@ impl SftpTransport for FakeSftpTransport {
                     bytes,
                     expected,
                 } => {
-                    self.writes
-                        .lock()
-                        .unwrap()
-                        .push((path.to_string(), bytes.clone(), expected));
-                    let mut files = self.files.lock().unwrap();
-                    let now = files.get(path.as_str()).map(|(b, m)| fake_stamp(b, *m));
-                    let result = if expected.is_some() && expected != now {
-                        Err(SaveFailure::Changed)
-                    } else {
-                        // Every save is a second later.
-                        let modified = files.get(path.as_str()).map_or(100, |(_, m)| m + 1);
-                        let stamp = fake_stamp(&bytes, modified);
-                        files.insert(path.to_string(), (bytes, modified));
-                        Ok(stamp)
+                    let result = self.write(&path, bytes, expected);
+                    events.send_blocking(SftpEvent::FileWritten { request_id, result })?;
+                }
+                // A program on this computer opens the file: a real file,
+                // in the folder the test's local side gives for copies.
+                SftpCommand::FetchFile {
+                    request_id,
+                    path,
+                    local,
+                } => {
+                    self.reads.lock().unwrap().push(path.to_string());
+                    let result = match self.files.lock().unwrap().get(path.as_str()) {
+                        Some((bytes, modified)) => std::fs::write(&local, bytes)
+                            .map(|()| fake_stamp(bytes, *modified))
+                            .map_err(|error| ReadFailure::Failed(error.to_string())),
+                        None => Err(ReadFailure::Failed("文件不存在".into())),
                     };
-                    drop(files);
+                    events.send_blocking(SftpEvent::FileFetched { request_id, result })?;
+                }
+                SftpCommand::WriteFileFrom {
+                    request_id,
+                    path,
+                    local,
+                    expected,
+                } => {
+                    let result = match std::fs::read(&local) {
+                        Ok(bytes) => self.write(&path, bytes, expected),
+                        Err(error) => Err(SaveFailure::Failed(error.to_string())),
+                    };
                     events.send_blocking(SftpEvent::FileWritten { request_id, result })?;
                 }
                 SftpCommand::Download(request) => {
@@ -297,6 +336,31 @@ impl SftpTransport for FakeSftpTransport {
     }
 }
 
+impl FakeSftpTransport {
+    /// A write over `path` in place: recorded, and refused when the file is
+    /// no longer `expected`. Every save is a second later.
+    fn write(
+        &self,
+        path: &RemotePath,
+        bytes: Vec<u8>,
+        expected: Option<FileStamp>,
+    ) -> Result<FileStamp, SaveFailure> {
+        self.writes
+            .lock()
+            .unwrap()
+            .push((path.to_string(), bytes.clone(), expected));
+        let mut files = self.files.lock().unwrap();
+        let now = files.get(path.as_str()).map(|(b, m)| fake_stamp(b, *m));
+        if expected.is_some() && expected != now {
+            return Err(SaveFailure::Changed);
+        }
+        let modified = files.get(path.as_str()).map_or(100, |(_, m)| m + 1);
+        let stamp = fake_stamp(&bytes, modified);
+        files.insert(path.to_string(), (bytes, modified));
+        Ok(stamp)
+    }
+}
+
 /// The local file system of the tests: every directory lists
 /// `fake_listing`, and changes are recorded, never made.
 #[derive(Clone, Default)]
@@ -308,9 +372,23 @@ pub struct FakeLocalDirectory {
     pub places: Arc<Mutex<Vec<(shellrs::sftp::Place, std::path::PathBuf)>>>,
     /// The folders listed, in order.
     pub listed: Arc<Mutex<Vec<std::path::PathBuf>>>,
+    /// Folders that are not there until something makes them.
+    pub missing: Arc<Mutex<std::collections::HashSet<std::path::PathBuf>>>,
+    /// The files handed to a program here, and with which: none is run.
+    pub opened: Arc<Mutex<Vec<(std::path::PathBuf, OpenWith)>>>,
+    /// What handing a file to a program fails with, if anything.
+    pub open_failure: Arc<Mutex<Option<OpenFailure>>>,
+    /// Where copies of remote files go: a real folder of the test's own,
+    /// made the first time it is asked for.
+    pub copies: Arc<Mutex<Option<tempfile::TempDir>>>,
 }
 
 impl FakeLocalDirectory {
+    /// The files handed to a program so far.
+    pub fn opened(&self) -> Vec<(std::path::PathBuf, OpenWith)> {
+        self.opened.lock().unwrap().clone()
+    }
+
     pub fn record(&self, call: String) -> anyhow::Result<()> {
         self.calls.lock().unwrap().push(call);
         Ok(())
@@ -322,10 +400,20 @@ impl LocalDirectoryProvider for FakeLocalDirectory {
         "/local/tester".into()
     }
     fn downloads(&self) -> std::path::PathBuf {
-        "/local/tester/Downloads".into()
+        if cfg!(windows) {
+            r"C:\local\tester\Downloads".into()
+        } else {
+            "/local/tester/Downloads".into()
+        }
+    }
+    fn is_dir(&self, path: &std::path::Path) -> bool {
+        !self.missing.lock().unwrap().contains(path)
     }
     fn list(&self, path: &std::path::Path) -> anyhow::Result<DirectoryListing> {
         self.listed.lock().unwrap().push(path.to_path_buf());
+        if self.missing.lock().unwrap().contains(path) {
+            anyhow::bail!("「{}」不存在", path.display());
+        }
         Ok(fake_listing(path.to_str().unwrap()))
     }
     fn places(&self) -> Vec<(shellrs::sftp::Place, std::path::PathBuf)> {
@@ -339,6 +427,10 @@ impl LocalDirectoryProvider for FakeLocalDirectory {
     }
     fn create_dir(&self, path: &std::path::Path) -> anyhow::Result<()> {
         self.record(format!("mkdir {}", path.display()))
+    }
+    fn create_dir_all(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        self.missing.lock().unwrap().remove(path);
+        self.record(format!("mkdir -p {}", path.display()))
     }
     fn create_file(&self, path: &std::path::Path) -> anyhow::Result<()> {
         self.files.lock().unwrap().insert(path.into(), Vec::new());
@@ -379,6 +471,29 @@ impl LocalDirectoryProvider for FakeLocalDirectory {
         drop(files);
         self.record(format!("write {}", path.display()))?;
         Ok(FileStamp::new(bytes.len() as u64, None))
+    }
+    fn open_with(&self, path: &std::path::Path, with: &OpenWith) -> Result<(), OpenFailure> {
+        if let Some(failure) = self.open_failure.lock().unwrap().clone() {
+            return Err(failure);
+        }
+        self.opened
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), with.clone()));
+        Ok(())
+    }
+    /// In 临时文件夹 when the test names one, else a folder of the fake's
+    /// own.
+    fn external_copies(&self, temporary: Option<&std::path::Path>) -> std::path::PathBuf {
+        if let Some(temporary) = temporary {
+            return temporary.join("ShellRS-open-test");
+        }
+        self.copies
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| tempfile::tempdir().unwrap())
+            .path()
+            .to_path_buf()
     }
     fn set_permissions(
         &self,
@@ -473,6 +588,52 @@ fn dotfiles_listing() -> DirectoryListing {
     )
 }
 
+/// A folder and a file named in GBK (issue #117), as the engine lists
+/// them: U+FFFD where the bytes were.
+pub const GBK_FOLDER: &str = "\u{fffd}\u{fffd}";
+pub const GBK_FILE: &str = "\u{fffd}\u{fffd}.txt";
+
+/// An old bastion host's folder: two names that are not UTF-8 beside one
+/// that is.
+fn gbk_listing() -> DirectoryListing {
+    DirectoryListing::new(
+        "/gbk",
+        vec![
+            DirectoryEntry::new(
+                GBK_FOLDER,
+                FileMetadata::new(EntryKind::Directory, 0, None, Some(0o755)),
+            ),
+            DirectoryEntry::new(
+                GBK_FILE,
+                FileMetadata::new(EntryKind::File, 10, Some(100), Some(0o644)),
+            ),
+            DirectoryEntry::new(
+                "readme.txt",
+                FileMetadata::new(EntryKind::File, 20, Some(200), Some(0o644)),
+            ),
+        ],
+    )
+}
+
+/// `/links`: a link to a folder, one to a file, and one to nothing.
+pub fn links_listing() -> DirectoryListing {
+    let link = |name: &str, target: Option<EntryKind>| {
+        DirectoryEntry::new(
+            name,
+            FileMetadata::new(EntryKind::Symlink, 9, Some(300), Some(0o120_777)),
+        )
+        .with_target_kind(target)
+    };
+    DirectoryListing::new(
+        "/links",
+        vec![
+            link("到目录", Some(EntryKind::Directory)),
+            link("到文件", Some(EntryKind::File)),
+            link("断开", None),
+        ],
+    )
+}
+
 pub fn fake_listing(path: &str) -> DirectoryListing {
     DirectoryListing::new(
         path,
@@ -496,7 +657,16 @@ pub fn fake_listing(path: &str) -> DirectoryListing {
             .with_target_kind(Some(EntryKind::Directory)),
         ]
         .into_iter()
-        .map(|entry| entry.with_owner(Some("root".into()), Some("wheel".into())))
+        .map(|entry| {
+            let (owner, group, ids) = if entry.name() == "文件 乙.txt" {
+                ("www-data", "www-data", (33, 33))
+            } else {
+                ("root", "wheel", (0, 0))
+            };
+            entry
+                .with_owner(Some(owner.into()), Some(group.into()))
+                .with_ids(Some(ids))
+        })
         .collect(),
     )
 }
@@ -510,7 +680,7 @@ pub fn open_workspace_with_sftp(
 
 pub fn open_workspace_with_services(
     cx: &mut TestAppContext,
-    provider: Arc<FakeSftpProvider>,
+    provider: Arc<dyn SftpTransportProvider>,
     local: FakeLocalDirectory,
 ) -> (WindowHandle<Root>, Entity<Workspace>) {
     init_app(cx);

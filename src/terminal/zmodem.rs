@@ -6,6 +6,10 @@
 //! it answers goes back to the other end. The protocol itself is the
 //! `zmodem2` crate: this is the wiring, the files, and the lines the
 //! terminal shows of it.
+//!
+//! The XMODEM and YMODEM transfers the user starts from the terminal's
+//! menu ([`super::xmodem`]) run here too, as another state: the keys, the
+//! cancel, the lines shown and the end of the connection are the same.
 
 use std::collections::VecDeque;
 use std::fs::{File, Metadata, OpenOptions};
@@ -16,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use zmodem2::{Action, Event, FileInfo, Position, Receiver, Sender};
 
+use super::xmodem::{ModemSession, ModemTransfer};
 use crate::i18n::t;
 use crate::shared::format_bytes;
 
@@ -23,16 +28,23 @@ use crate::shared::format_bytes;
 /// (ZRINIT) from `rz` waiting for files, or `00` (ZRQINIT) from `sz`
 /// offering some.
 const HEADER: &[u8] = b"**\x18B0";
-const CAN: u8 = 0x18;
+/// What `rz` opens with and says again after every file: a ZRINIT hex
+/// header. Its fourth byte (ZF0, the last two of the eight hex digits
+/// after the type) has `ESCCTL` when it wants every control character
+/// escaped (`rz -e`).
+const ZRINIT: &[u8] = b"**\x18B01";
+const ESCCTL: u8 = 0x40;
+pub(super) const CAN: u8 = 0x18;
 /// ZMODEM's escape, the same byte as CAN.
 const ZDLE: u8 = CAN;
+const XON: u8 = 0x11;
 /// lrzsz's `rz` and `sz` give up on five CANs in a row, which is how the
 /// other end cancels; so does this.
 const CANCEL_RUN: usize = 5;
 /// What cancels a transfer: ten CANs, then ten backspaces to rub them
 /// out where they show. The same bytes as zmodem2's `abort` and lrzsz's
 /// `canit()`.
-const ABORT: [u8; 20] = [
+pub(super) const ABORT: [u8; 20] = [
     CAN, CAN, CAN, CAN, CAN, CAN, CAN, CAN, CAN, CAN, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
 ];
 /// How long the other end may say nothing before it is asked again (the
@@ -54,6 +66,14 @@ const FRAME_QUICK: Duration = Duration::from_secs(1);
 const FRAME_SLOW: Duration = Duration::from_secs(3);
 /// Bad headers in a row tolerated before giving up.
 const ERRORS: u32 = 10;
+/// Times in a row the other end may ask for the same part of a file
+/// again before an upload is given up: something on the way changes it
+/// the same way every time. One garbled subpacket can cost several asks
+/// (lrzsz's `rz` asks again for about every 40 KB streamed after it, which
+/// it reads as garbage), and lrzsz's `rz` gives up after 20, zmodem2's
+/// after 10. This side ends it first, so its CANs come after what it sent
+/// and `rz` reads all of it: nothing is left over for the shell.
+const RESENT_AT_MOST: u32 = 8;
 /// After this side stops a download, the sender streams on until it reads
 /// the CANs, which lrzsz's `sz` does only now and then (within a few
 /// hundred milliseconds). Its data is swallowed meanwhile, until the
@@ -71,12 +91,31 @@ const HELD_AT_MOST: usize = 64 * 1024;
 /// them to answer.
 pub(crate) const DROPPED_FOR: Duration = Duration::from_secs(10);
 
-/// Which way the files go: up to the other end, which runs `rz`, or down
-/// from it, which runs `sz`.
+/// Which way the files go: up to the other end, which runs `rz` (or an
+/// XMODEM or YMODEM receiver), or down from it, which runs `sz`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ZmodemDirection {
+pub enum TransferDirection {
     Upload,
     Download,
+}
+
+/// The protocol a transfer in the terminal speaks, for the lines it shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferProtocol {
+    Zmodem,
+    Xmodem,
+    Ymodem,
+}
+
+impl TransferProtocol {
+    /// Its name, the same in every language.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Zmodem => "ZMODEM",
+            Self::Xmodem => "XMODEM",
+            Self::Ymodem => "YMODEM",
+        }
+    }
 }
 
 /// What the user chose for a transfer the other end started.
@@ -98,6 +137,8 @@ pub(crate) enum ZmodemControl {
     Cancel,
     /// Files dropped on the terminal, which typed `rz` for them.
     Dropped(Vec<PathBuf>),
+    /// An XMODEM or YMODEM transfer the user started from the menu.
+    Start(ModemTransfer),
 }
 
 /// What a chunk of output, an answer or the time came to.
@@ -110,7 +151,7 @@ pub(crate) struct Fed {
     /// For the other end.
     pub wire: Vec<u8>,
     /// The user has to choose files or a folder.
-    pub ask: Option<ZmodemDirection>,
+    pub ask: Option<TransferDirection>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -120,7 +161,7 @@ pub(crate) enum Shown {
 }
 
 impl Fed {
-    fn output(&mut self, bytes: &[u8]) {
+    pub(super) fn output(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
@@ -130,7 +171,7 @@ impl Fed {
         }
     }
 
-    fn note(&mut self, note: Note) {
+    pub(super) fn note(&mut self, note: Note) {
         self.shown.push(Shown::Note(note));
     }
 }
@@ -138,16 +179,19 @@ impl Fed {
 /// A line the terminal shows of a transfer.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Note {
-    Started(ZmodemDirection, Option<PathBuf>),
-    /// Rewritten in place while the file moves.
+    /// The transfer began: an upload, or a download into a folder (an
+    /// XMODEM download, into a file).
+    Started(TransferProtocol, TransferDirection, Option<PathBuf>),
+    /// Rewritten in place while the file moves. An XMODEM download has no
+    /// size to go by.
     Progress {
         name: String,
         done: u64,
-        size: u64,
+        size: Option<u64>,
         rate: u64,
     },
     Done {
-        direction: ZmodemDirection,
+        direction: TransferDirection,
         name: String,
         size: u64,
         rate: u64,
@@ -167,9 +211,20 @@ pub(crate) enum Note {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Failure {
     NoAnswer,
+    /// An XMODEM or YMODEM sender never heard the receiver start.
+    NoReceiver,
+    /// An XMODEM or YMODEM receiver never had a block.
+    NoSender,
     /// The other end cancelled.
     Peer,
     Corrupt,
+    /// The other end kept asking for the same part of a file: see
+    /// `RESENT_AT_MOST`.
+    Garbled,
+    /// An XMODEM or YMODEM receiver turned the same block down every time.
+    Rejected,
+    /// An XMODEM or YMODEM sender skipped or went back past a block.
+    OutOfOrder,
     Read {
         path: PathBuf,
         error: String,
@@ -188,12 +243,15 @@ impl Note {
     /// for progress, which the next note writes over.
     pub(crate) fn render(&self, columns: usize) -> String {
         let line = match self {
-            Note::Started(ZmodemDirection::Upload, _) => t!("terminal.zmodem.uploading"),
-            Note::Started(ZmodemDirection::Download, folder) => t!(
-                "terminal.zmodem.downloading",
-                folder = folder
+            Note::Started(protocol, TransferDirection::Upload, _) => {
+                t!("terminal.transfer.uploading", protocol = protocol.name())
+            }
+            Note::Started(protocol, TransferDirection::Download, target) => t!(
+                "terminal.transfer.downloading",
+                protocol = protocol.name(),
+                target = target
                     .as_deref()
-                    .map(|folder| folder.display().to_string())
+                    .map(|target| target.display().to_string())
                     .unwrap_or_default()
             ),
             Note::Progress {
@@ -202,13 +260,16 @@ impl Note {
                 size,
                 rate,
             } => {
-                let figures = format!(
-                    "  {}%  {} / {}  {}/s",
-                    percent(*done, *size),
-                    format_bytes(*done),
-                    format_bytes(*size),
-                    format_bytes(*rate)
-                );
+                let figures = match size {
+                    Some(size) => format!(
+                        "  {}%  {} / {}  {}/s",
+                        percent(*done, *size),
+                        format_bytes(*done),
+                        format_bytes(*size),
+                        format_bytes(*rate)
+                    ),
+                    None => format!("  {}  {}/s", format_bytes(*done), format_bytes(*rate)),
+                };
                 let room = columns.saturating_sub(figures.width() + 1);
                 return format!("\r\x1b[K{}{figures}", fit(name, room));
             }
@@ -220,17 +281,17 @@ impl Note {
             } => {
                 let (size, rate) = (format_bytes(*size), format!("{}/s", format_bytes(*rate)));
                 match direction {
-                    ZmodemDirection::Upload => {
+                    TransferDirection::Upload => {
                         t!(
-                            "terminal.zmodem.uploaded",
+                            "terminal.transfer.uploaded",
                             name = name,
                             size = size,
                             rate = rate
                         )
                     }
-                    ZmodemDirection::Download => {
+                    TransferDirection::Download => {
                         t!(
-                            "terminal.zmodem.downloaded",
+                            "terminal.transfer.downloaded",
                             name = name,
                             size = size,
                             rate = rate
@@ -240,26 +301,31 @@ impl Note {
             }
             Note::Skipped(name) => t!("terminal.zmodem.skipped", name = name),
             Note::FileFailed { name, error } => {
-                t!("terminal.zmodem.file_failed", name = name, error = error)
+                t!("terminal.transfer.file_failed", name = name, error = error)
             }
             Note::Failed(failure) => match failure {
-                Failure::NoAnswer => t!("terminal.zmodem.no_answer"),
-                Failure::Peer => t!("terminal.zmodem.peer_cancelled"),
-                Failure::Corrupt => t!("terminal.zmodem.corrupt"),
+                Failure::NoAnswer => t!("terminal.transfer.no_answer"),
+                Failure::NoReceiver => t!("terminal.transfer.no_receiver"),
+                Failure::NoSender => t!("terminal.transfer.no_sender"),
+                Failure::Peer => t!("terminal.transfer.peer_cancelled"),
+                Failure::Corrupt => t!("terminal.transfer.corrupt"),
+                Failure::Garbled => t!("terminal.zmodem.garbled"),
+                Failure::Rejected => t!("terminal.transfer.rejected"),
+                Failure::OutOfOrder => t!("terminal.transfer.out_of_order"),
                 Failure::Read { path, error } => t!(
-                    "terminal.zmodem.read_failed",
+                    "terminal.transfer.read_failed",
                     path = path.display().to_string(),
                     error = error
                 ),
                 Failure::Write { path, error } => t!(
-                    "terminal.zmodem.write_failed",
+                    "terminal.transfer.write_failed",
                     path = path.display().to_string(),
                     error = error
                 ),
-                Failure::Disconnected => t!("terminal.zmodem.disconnected"),
-                Failure::Protocol(error) => t!("terminal.zmodem.protocol", error = error),
+                Failure::Disconnected => t!("terminal.transfer.disconnected"),
+                Failure::Protocol(error) => t!("terminal.transfer.protocol", error = error),
             },
-            Note::Cancelled => t!("terminal.zmodem.cancelled"),
+            Note::Cancelled => t!("terminal.transfer.cancelled"),
         };
         format!("\r\x1b[K{line}\r\n")
     }
@@ -308,13 +374,13 @@ struct Detector {
 impl Detector {
     /// `bytes` with what is not a header for the screen, and the header's
     /// direction with everything from it on, once one comes.
-    fn scan(&mut self, bytes: &[u8]) -> (Vec<u8>, Option<(ZmodemDirection, Vec<u8>)>) {
+    fn scan(&mut self, bytes: &[u8]) -> (Vec<u8>, Option<(TransferDirection, Vec<u8>)>) {
         let mut screen = Vec::with_capacity(bytes.len());
         for (index, &byte) in bytes.iter().enumerate() {
             if self.matched == HEADER.len() {
                 let direction = match byte {
-                    b'0' => Some(ZmodemDirection::Download),
-                    b'1' => Some(ZmodemDirection::Upload),
+                    b'0' => Some(TransferDirection::Download),
+                    b'1' => Some(TransferDirection::Upload),
                     _ => None,
                 };
                 if let Some(direction) = direction {
@@ -363,10 +429,12 @@ enum State {
     /// The user is choosing files or a folder. What the other end sends
     /// meanwhile (its header again) waits for the answer.
     Asking {
-        direction: ZmodemDirection,
+        direction: TransferDirection,
         held: Vec<u8>,
     },
     Transfer(Box<Transfer>),
+    /// An XMODEM or YMODEM transfer the user started.
+    Modem(Box<ModemSession>),
     /// A download this side stopped, the sender perhaps still streaming;
     /// see `DRAIN_QUIET`. What came since the last subpacket ended is kept:
     /// what follows it, once quiet, is the shell's prompt.
@@ -399,6 +467,7 @@ impl Zmodem {
     pub(crate) fn deadline(&self) -> Option<Instant> {
         match &self.state {
             State::Transfer(transfer) => Some(transfer.next_tick),
+            State::Modem(session) => Some(session.deadline()),
             State::Draining { quiet_at, .. } => Some(*quiet_at),
             _ => None,
         }
@@ -442,7 +511,7 @@ impl Zmodem {
                         .take()
                         .filter(|(_, at)| now.duration_since(*at) <= DROPPED_FOR);
                     match (direction, dropped) {
-                        (ZmodemDirection::Upload, Some((files, _))) => {
+                        (TransferDirection::Upload, Some((files, _))) => {
                             self.state = Transfer::send(files, now, fed);
                         }
                         _ => {
@@ -462,6 +531,13 @@ impl Zmodem {
                     }
                     return;
                 }
+                State::Modem(session) => match session.feed(&input, now, fed) {
+                    None => return,
+                    Some(leftover) => {
+                        self.state = State::Idle;
+                        input = leftover;
+                    }
+                },
                 State::Transfer(transfer) => match transfer.pump(&input, now, fed) {
                     None => return,
                     Some(ended) => {
@@ -528,7 +604,23 @@ impl Zmodem {
                     transfer.abort(Note::Cancelled);
                     self.run(Vec::new(), now, true, &mut fed);
                 }
+                State::Modem(session) => {
+                    if let Some(leftover) = session.cancel(now, &mut fed) {
+                        self.state = State::Idle;
+                        self.run(leftover, now, true, &mut fed);
+                    }
+                }
             },
+            // The UI thread checks first that nothing has the terminal; a
+            // transfer that came up meanwhile goes on.
+            ZmodemControl::Start(request) => {
+                if matches!(self.state, State::Idle) {
+                    self.dropped = None;
+                    if let Some(session) = ModemSession::start(request, now, &mut fed) {
+                        self.state = State::Modem(session);
+                    }
+                }
+            }
             ZmodemControl::Reply(reply) => {
                 let State::Asking { direction, held } = &mut self.state else {
                     // An answer for a connection since gone.
@@ -537,14 +629,14 @@ impl Zmodem {
                 let (direction, held) = (*direction, std::mem::take(held));
                 match (direction, reply) {
                     // `rz` said it is ready: the sender takes that at once.
-                    (ZmodemDirection::Upload, ZmodemReply::Files(files)) => {
+                    (TransferDirection::Upload, ZmodemReply::Files(files)) => {
                         self.state = Transfer::send(files, now, &mut fed);
                         self.run(held, now, true, &mut fed);
                     }
                     // The receiver says it is ready itself. Answering the
                     // `sz` header held meanwhile too would say it twice,
                     // and `sz` would offer its first file twice.
-                    (ZmodemDirection::Download, ZmodemReply::Folder(folder)) => {
+                    (TransferDirection::Download, ZmodemReply::Folder(folder)) => {
                         self.state = Transfer::receive(folder, now, &mut fed);
                         self.run(Vec::new(), now, true, &mut fed);
                     }
@@ -570,6 +662,12 @@ impl Zmodem {
             State::Transfer(transfer) if now >= transfer.next_tick => {
                 transfer.quiet(now);
                 self.run(Vec::new(), now, true, &mut fed);
+            }
+            State::Modem(session) if now >= session.deadline() => {
+                if let Some(leftover) = session.tick(now, &mut fed) {
+                    self.state = State::Idle;
+                    self.run(leftover, now, true, &mut fed);
+                }
             }
             // The sender has stopped: what text came last is for the
             // screen.
@@ -597,6 +695,7 @@ impl Zmodem {
                 transfer.peer.discard();
                 fed.note(Note::Failed(Failure::Disconnected));
             }
+            State::Modem(mut session) => session.disconnected(&mut fed),
         }
         self.dropped = None;
         fed
@@ -633,14 +732,17 @@ enum Peer {
         folder: PathBuf,
         file: Option<Incoming>,
     },
-    Sending {
-        sender: Sender,
-        files: VecDeque<PathBuf>,
-        file: Option<Outgoing>,
-        /// The next file is to start, or the session to end.
-        next: bool,
-        pace: Pace,
-    },
+    Sending(Upload),
+}
+
+struct Upload {
+    sender: Sender,
+    files: VecDeque<PathBuf>,
+    file: Option<Outgoing>,
+    /// The next file is to start, or the session to end.
+    next: bool,
+    pace: Pace,
+    escaping: Escaping,
 }
 
 /// The window an upload streams, after how long the last lot of
@@ -686,6 +788,20 @@ impl Pace {
         }
     }
 
+    /// The other end asked for what was sent again: no sign of a quick
+    /// link, and the less streams on past a part garbled on the way, the
+    /// less of it a program between can take for its own (issue #193). The
+    /// window halves, and the next lot is timed afresh.
+    fn rewound(&mut self, sender: &mut Sender) {
+        self.waiting = false;
+        self.started = None;
+        let window = (self.window / 2).max(1);
+        if window != self.window {
+            self.window = window;
+            sender.set_streaming_window(window);
+        }
+    }
+
     /// The sender has nothing to send until the other end answers.
     fn wait(&mut self) {
         self.waiting = true;
@@ -698,32 +814,108 @@ impl Pace {
     }
 }
 
-/// `bytes` from the sender as they go on the wire, with NULs escaped
-/// too: busybox's telnetd drops a NUL that ends what it reads from the
-/// connection, wherever in the data that falls. ZMODEM lets any control
-/// character go as ZDLE and the character with bit 6 flipped (lrzsz's
-/// `sz -e` sends all of them so), and every receiver reads it back.
-fn put_escaped(wire: &mut Vec<u8>, bytes: &[u8]) {
-    for &byte in bytes {
-        if byte == 0 {
-            wire.extend_from_slice(&[ZDLE, 0x40]);
-        } else {
-            wire.push(byte);
+/// How the sender's bytes go on the wire. zmodem2 escapes ZDLE, DLE, XON,
+/// XOFF, CR and DEL, most of them with the high bit set too. ZMODEM lets
+/// any control character go as ZDLE and the character with bit 6 flipped,
+/// and every receiver reads it back (lrzsz's `sz -e` sends all of them
+/// so). This side escapes more:
+///
+/// - NUL: busybox's telnetd drops one that ends what it reads from the
+///   connection, wherever in the data that falls.
+/// - LF: OpenSSH's client, when `rz` runs behind one (ssh on to another
+///   machine there), takes a `~` after a line end as its escape and eats
+///   it with the next byte (`~?`, `~~`; `~.` closes the connection, and
+///   what follows goes to the shell before it as typed text). The CRs are
+///   escaped already (issue #193).
+/// - Every control character, once `rz` asks for it (`rz -e`, `ESCCTL` in
+///   its ZRINIT): lrzsz's then drops any that comes as it is, and a telnet
+///   client on the way takes its escape, Ctrl+], anywhere. It stays asked
+///   for the rest of the session, as lrzsz's `sz` keeps it.
+///
+/// What zmodem2 itself leaves as it is stays so: its ZDLEs, the line end
+/// of a hex header (the only CR and XON it writes as they are, and the
+/// LF after that CR), and the cancel sequence.
+#[derive(Default)]
+struct Escaping {
+    /// `rz` wants every control character escaped.
+    controls: bool,
+    /// The byte before was a CR as it is: the LF after it ends a hex
+    /// header.
+    after_cr: bool,
+    /// The cancel sequence goes: its backspaces stay as they are.
+    cancelling: bool,
+    /// The end of what `rz` said so far, which may hold the start of a
+    /// ZRINIT.
+    heard: Vec<u8>,
+}
+
+impl Escaping {
+    /// Take what `rz` said: a ZRINIT in it may ask for every control
+    /// character escaped.
+    fn hear(&mut self, input: &[u8]) {
+        // The header's start and type, then four bytes as hex digits.
+        const WHOLE: usize = ZRINIT.len() + 8;
+        let mut heard = std::mem::take(&mut self.heard);
+        heard.extend_from_slice(input);
+        let mut from = 0;
+        while let Some(found) = heard[from..]
+            .windows(ZRINIT.len())
+            .position(|window| window == ZRINIT)
+        {
+            let start = from + found;
+            let Some(digits) = heard.get(start + ZRINIT.len()..start + WHOLE) else {
+                break;
+            };
+            if let Some(flags) = zf0(digits) {
+                self.controls |= flags & ESCCTL != 0;
+            }
+            from = start + 1;
+        }
+        heard.drain(..heard.len().saturating_sub(WHOLE - 1));
+        self.heard = heard;
+    }
+
+    /// `bytes` from the sender, as they go on the wire.
+    fn put(&mut self, wire: &mut Vec<u8>, bytes: &[u8]) {
+        for &byte in bytes {
+            let line_end = std::mem::replace(&mut self.after_cr, byte == b'\r') && byte == b'\n';
+            let escape = !self.cancelling
+                && match byte {
+                    0 => true,
+                    b'\n' => !line_end,
+                    ZDLE | b'\r' | XON => false,
+                    _ => self.controls && byte & 0x60 == 0,
+                };
+            if escape {
+                wire.extend_from_slice(&[ZDLE, byte ^ 0x40]);
+            } else {
+                wire.push(byte);
+            }
         }
     }
 }
 
+/// ZF0 of a header whose four bytes are `digits`, eight hex digits.
+fn zf0(digits: &[u8]) -> Option<u8> {
+    if !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let last = std::str::from_utf8(digits.get(6..8)?).ok()?;
+    u8::from_str_radix(last, 16).ok()
+}
+
 /// How far a file has come, for the progress line.
-struct Progress {
-    name: String,
-    size: u64,
-    done: u64,
+pub(super) struct Progress {
+    pub(super) name: String,
+    /// None when the other end did not say: an XMODEM download.
+    pub(super) size: Option<u64>,
+    pub(super) done: u64,
     started: Instant,
     shown: Option<Instant>,
 }
 
 impl Progress {
-    fn new(name: String, size: u64, now: Instant) -> Self {
+    pub(super) fn new(name: String, size: Option<u64>, now: Instant) -> Self {
         Self {
             name,
             size,
@@ -743,7 +935,7 @@ impl Progress {
         }
     }
 
-    fn show(&mut self, now: Instant, fed: &mut Fed) {
+    pub(super) fn show(&mut self, now: Instant, fed: &mut Fed) {
         if self
             .shown
             .is_some_and(|shown| now.duration_since(shown) < PROGRESS_EVERY)
@@ -759,7 +951,7 @@ impl Progress {
         });
     }
 
-    fn done(&self, direction: ZmodemDirection, now: Instant) -> Note {
+    pub(super) fn done(&self, direction: TransferDirection, now: Instant) -> Note {
         Note::Done {
             direction,
             name: self.name.clone(),
@@ -780,7 +972,11 @@ struct Outgoing {
     progress: Progress,
     path: PathBuf,
     file: File,
+    /// Where the next read starts: how far the file has been sent.
     position: u64,
+    /// Where the other end last asked to go back to, and how many times
+    /// in a row: see `RESENT_AT_MOST`.
+    rewound: Option<(u64, u32)>,
 }
 
 impl Transfer {
@@ -804,7 +1000,8 @@ impl Transfer {
             Err(error) => return failed(Failure::Protocol(error.to_string()), fed),
         };
         fed.note(Note::Started(
-            ZmodemDirection::Download,
+            TransferProtocol::Zmodem,
+            TransferDirection::Download,
             Some(folder.clone()),
         ));
         State::Transfer(Box::new(Self::new(
@@ -824,15 +1021,20 @@ impl Transfer {
             Err(error) => return failed(Failure::Protocol(error.to_string()), fed),
         };
         sender.set_streaming_window(WINDOW_FIRST);
-        fed.note(Note::Started(ZmodemDirection::Upload, None));
+        fed.note(Note::Started(
+            TransferProtocol::Zmodem,
+            TransferDirection::Upload,
+            None,
+        ));
         State::Transfer(Box::new(Self::new(
-            Peer::Sending {
+            Peer::Sending(Upload {
                 sender,
                 files: files.into(),
                 file: None,
                 next: true,
                 pace: Pace::new(),
-            },
+                escaping: Escaping::default(),
+            }),
             now,
         )))
     }
@@ -854,7 +1056,7 @@ impl Transfer {
         // Only sends the handshake again while it is not answered yet.
         let _ = match &mut self.peer {
             Peer::Receiving { receiver, .. } => receiver.timeout(),
-            Peer::Sending { sender, .. } => sender.timeout(),
+            Peer::Sending(upload) => upload.sender.timeout(),
         };
     }
 
@@ -868,7 +1070,10 @@ impl Transfer {
             Peer::Receiving { receiver, .. } => {
                 let _ = receiver.abort();
             }
-            Peer::Sending { sender, .. } => sender.abort(),
+            Peer::Sending(upload) => {
+                upload.escaping.cancelling = true;
+                upload.sender.abort();
+            }
         }
     }
 
@@ -904,6 +1109,9 @@ impl Transfer {
                 drain: false,
             });
         }
+        if let Peer::Sending(upload) = &mut self.peer {
+            upload.escaping.hear(input);
+        }
         let mut input = input;
         loop {
             let step = match &mut self.peer {
@@ -912,13 +1120,7 @@ impl Transfer {
                     folder,
                     file,
                 } => receive_step(receiver, folder, file, now, fed),
-                Peer::Sending {
-                    sender,
-                    files,
-                    file,
-                    next,
-                    pace,
-                } => send_step(sender, files, file, next, pace, now, fed),
+                Peer::Sending(upload) => send_step(upload, now, fed),
             };
             match step {
                 Step::Moved => {
@@ -955,7 +1157,7 @@ impl Transfer {
                     }
                     let submitted = match &mut self.peer {
                         Peer::Receiving { receiver, .. } => receiver.submit_wire(input),
-                        Peer::Sending { sender, .. } => sender.submit_wire(input),
+                        Peer::Sending(upload) => upload.sender.submit_wire(input),
                     };
                     match submitted {
                         Ok(0) => return None,
@@ -1013,13 +1215,20 @@ fn text_after_data(bytes: &[u8]) -> &[u8] {
             bytes.get(at..).unwrap_or_default()
         }
     };
-    let rest = without_cancel(rest);
+    text_at_end(rest)
+}
+
+/// What the screen shows of `bytes`, the last that came of a sender this
+/// side stopped: all of it if it reads as text, or else the text it ends
+/// with, without the CANs and backspaces a sender gives up with.
+pub(super) fn text_at_end(bytes: &[u8]) -> &[u8] {
+    let rest = without_cancel(bytes);
     if looks_like_text(rest) {
         return rest;
     }
-    // A subpacket cut short: `sz` throws away what it has not written out
-    // yet as it gives up. The text at the end, perhaps after a few bytes
-    // of the data.
+    // A block cut short: `sz` throws away what it has not written out yet
+    // as it gives up. The text at the end, perhaps after a few bytes of
+    // the data.
     let start = rest
         .iter()
         .rposition(|byte| !is_text_byte(*byte))
@@ -1090,9 +1299,9 @@ impl Peer {
                     }
                     _ => return,
                 },
-                Peer::Sending { sender, .. } => match sender.poll() {
+                Peer::Sending(upload) => match upload.sender.poll() {
                     Action::WriteWire(bytes) => {
-                        put_escaped(&mut fed.wire, bytes);
+                        upload.escaping.put(&mut fed.wire, bytes);
                         bytes.len()
                     }
                     _ => return,
@@ -1100,7 +1309,7 @@ impl Peer {
             };
             match self {
                 Peer::Receiving { receiver, .. } => receiver.wire_written(written),
-                Peer::Sending { sender, .. } => sender.wire_written(written),
+                Peer::Sending(upload) => upload.sender.wire_written(written),
             }
         }
     }
@@ -1152,7 +1361,7 @@ fn receive_step(
         }
         Action::Event(Event::FileStarted(info)) => {
             let name = file_name_of(info.name);
-            let size = info.size.map_or(0, |size| u64::from(size.get()));
+            let size = info.size.map(|size| u64::from(size.get()));
             let modified = info.modified;
             match create_unique(folder, &name) {
                 Ok((path, created)) => {
@@ -1191,7 +1400,7 @@ fn receive_step(
                         let _ = written
                             .set_modified(UNIX_EPOCH + Duration::from_secs(u64::from(seconds)));
                     }
-                    fed.note(progress.done(ZmodemDirection::Download, now));
+                    fed.note(progress.done(TransferDirection::Download, now));
                     Step::Said
                 }
                 Err(error) => {
@@ -1209,31 +1418,45 @@ fn receive_step(
     }
 }
 
-fn send_step(
-    sender: &mut Sender,
-    files: &mut VecDeque<PathBuf>,
-    file: &mut Option<Outgoing>,
-    next: &mut bool,
-    pace: &mut Pace,
-    now: Instant,
-    fed: &mut Fed,
-) -> Step {
+fn send_step(upload: &mut Upload, now: Instant, fed: &mut Fed) -> Step {
+    let Upload {
+        sender,
+        files,
+        file,
+        next,
+        pace,
+        escaping,
+    } = upload;
     match sender.poll() {
         Action::WriteWire(bytes) => {
-            put_escaped(&mut fed.wire, bytes);
+            escaping.put(&mut fed.wire, bytes);
             let written = bytes.len();
             sender.wire_written(written);
             Step::Wrote
         }
         Action::ReadFile { offset, max_len } => {
-            pace.moved(sender, now);
             let Some(outgoing) = file.as_mut() else {
                 return Step::Abort(Note::Failed(Failure::Protocol(
                     zmodem2::Error::InvalidState.to_string(),
                 )));
             };
             let offset = u64::from(offset.get());
-            let wanted = (max_len as u64).min(outgoing.progress.size.saturating_sub(offset));
+            // Back to what was sent: the other end asked for it again.
+            if offset < outgoing.position {
+                let times = match outgoing.rewound {
+                    Some((at, times)) if at == offset => times + 1,
+                    _ => 1,
+                };
+                outgoing.rewound = Some((offset, times));
+                if times >= RESENT_AT_MOST {
+                    return Step::Abort(Note::Failed(Failure::Garbled));
+                }
+                pace.rewound(sender);
+            } else {
+                pace.moved(sender, now);
+            }
+            let size = outgoing.progress.size.unwrap_or_default();
+            let wanted = (max_len as u64).min(size.saturating_sub(offset));
             let data = match outgoing.read(offset, wanted as usize) {
                 Ok(data) if !data.is_empty() => data,
                 Ok(_) => {
@@ -1262,10 +1485,10 @@ fn send_step(
                 let progress = &outgoing.progress;
                 // lrzsz's `rz` keeps a file it has (ZSKIP) unless run as
                 // `rz -y`.
-                fed.note(if progress.done < progress.size {
+                fed.note(if progress.size.is_some_and(|size| progress.done < size) {
                     Note::Skipped(progress.name.clone())
                 } else {
-                    progress.done(ZmodemDirection::Upload, now)
+                    progress.done(TransferDirection::Upload, now)
                 });
             }
             *next = true;
@@ -1336,13 +1559,14 @@ fn start_next(
             });
             continue;
         }
-        let mut progress = Progress::new(name, u64::from(size), now);
+        let mut progress = Progress::new(name, Some(u64::from(size)), now);
         progress.show(now, fed);
         *file = Some(Outgoing {
             progress,
             path,
             file: opened,
             position: 0,
+            rewound: None,
         });
         return Step::Said;
     }
@@ -1378,7 +1602,7 @@ impl Outgoing {
 /// The name a received file is saved under: the last part of what the
 /// sender gave, which may be a path, without control characters (nor,
 /// on Windows, what its file names cannot have).
-fn file_name_of(raw: &[u8]) -> String {
+pub(super) fn file_name_of(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let last = text.rsplit(['/', '\\']).next().unwrap_or_default();
     let name: String = last
@@ -1400,7 +1624,7 @@ fn file_name_of(raw: &[u8]) -> String {
 
 /// A new file in `folder` called `name`, or `name (1)`, `name (2)` … when
 /// it is taken: a download never overwrites.
-fn create_unique(folder: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+pub(super) fn create_unique(folder: &Path, name: &str) -> io::Result<(PathBuf, File)> {
     let as_path = Path::new(name);
     let stem = as_path
         .file_stem()
@@ -1426,7 +1650,7 @@ fn create_unique(folder: &Path, name: &str) -> io::Result<(PathBuf, File)> {
 }
 
 /// When the file last changed, in seconds since the epoch, if that fits.
-fn modified_of(metadata: &Metadata) -> Option<u32> {
+pub(super) fn modified_of(metadata: &Metadata) -> Option<u32> {
     let modified = metadata.modified().ok()?;
     let seconds = modified
         .duration_since(UNIX_EPOCH)
@@ -1440,13 +1664,13 @@ fn modified_of(metadata: &Metadata) -> Option<u32> {
 /// The mode `rz` gives the file: a regular file's, with this one's
 /// permissions where there are any.
 #[cfg(unix)]
-fn mode_of(metadata: &Metadata) -> u32 {
+pub(super) fn mode_of(metadata: &Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     0o100_000 | (metadata.permissions().mode() & 0o7777)
 }
 
 #[cfg(not(unix))]
-fn mode_of(_: &Metadata) -> u32 {
+pub(super) fn mode_of(_: &Metadata) -> u32 {
     0o100_644
 }
 

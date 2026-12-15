@@ -88,14 +88,17 @@ macro_rules! shortcut {
 }
 
 /// The shortcuts of 设置 › 键盘快捷键, in the order the page lists them.
-pub static SHORTCUTS: [Shortcut; 34] = [
+/// Where macOS has ⌘, Windows and Linux have Ctrl+Shift, as Windows
+/// Terminal, GNOME Terminal and Konsole do: Ctrl with a letter alone is a
+/// control character, the shell's in a terminal, and Alt is its Meta.
+pub static SHORTCUTS: [Shortcut; 41] = [
     shortcut!(
         "new-host",
         "app.shortcut.new_host",
         General,
         &[],
         "cmd-n",
-        "ctrl-n",
+        "ctrl-shift-n",
         NewHost
     ),
     shortcut!(
@@ -104,7 +107,7 @@ pub static SHORTCUTS: [Shortcut; 34] = [
         General,
         &[],
         "cmd-shift-n",
-        "ctrl-shift-n",
+        "ctrl-shift-g",
         NewGroup
     ),
     shortcut!(
@@ -134,13 +137,26 @@ pub static SHORTCUTS: [Shortcut; 34] = [
         "ctrl-,",
         OpenSettings
     ),
+    // None until one is chosen: every letter with ⌘ or Ctrl+Shift is taken
+    // or is the shell's.
+    shortcut!(
+        "open-status",
+        "app.shortcut.open_status",
+        General,
+        &[],
+        "",
+        "",
+        OpenStatus
+    ),
+    // Ctrl+Shift+B elsewhere: Ctrl+B is the shell's in a terminal, tmux's
+    // prefix among others.
     shortcut!(
         "toggle-sidebar",
         "app.shortcut.toggle_sidebar",
         General,
         &[],
         "cmd-b",
-        "ctrl-b",
+        "ctrl-shift-b",
         ToggleHostPanel
     ),
     shortcut!(
@@ -151,6 +167,18 @@ pub static SHORTCUTS: [Shortcut; 34] = [
         "cmd-alt-b",
         "ctrl-alt-b",
         ToggleToolSidebar
+    ),
+    // Xshell opens its file transfer on Ctrl+Alt+F; 文件 is that beside the
+    // terminal, on its own connection. ⌥ as for the right sidebar (issue
+    // #137).
+    shortcut!(
+        "toggle-files",
+        "app.shortcut.toggle_files",
+        General,
+        &[],
+        "cmd-alt-f",
+        "ctrl-alt-f",
+        ToggleTool(ToolKind::Files)
     ),
     shortcut!(
         "toggle-compose-pane",
@@ -193,16 +221,6 @@ pub static SHORTCUTS: [Shortcut; 34] = [
         system_wide: true,
         action: |_| Box::new(ShowOrHideApp),
     },
-    // In a terminal ⌘K clears instead, as in other macOS terminals.
-    shortcut!(
-        "focus-search",
-        "app.shortcut.focus_search",
-        General,
-        &[],
-        "cmd-k",
-        "ctrl-k",
-        FocusSearch
-    ),
     // In a terminal the same keys size its text instead, as terminals do.
     shortcut!(
         "zoom-in",
@@ -237,17 +255,62 @@ pub static SHORTCUTS: [Shortcut; 34] = [
         General,
         &[],
         "cmd-q",
-        "ctrl-q",
+        "ctrl-shift-q",
         Quit
     ),
+    // Ctrl+Shift+T elsewhere, as Windows Terminal, GNOME Terminal and
+    // Konsole open a tab: Ctrl+T is the shell's in a terminal (readline,
+    // vim's indent), so it opened none from one (issue #163).
     shortcut!(
         "new-local-terminal",
         "app.shortcut.new_local_terminal",
         Tabs,
         &[],
         "cmd-t",
-        "ctrl-t",
+        "ctrl-shift-t",
         NewLocalTerminal
+    ),
+    // As Windows Terminal duplicates a tab (issue #137).
+    shortcut!(
+        "duplicate-terminal",
+        "app.shortcut.duplicate_terminal",
+        Tabs,
+        &[],
+        "cmd-alt-shift-d",
+        "ctrl-alt-d",
+        DuplicateFrontTerminal
+    ),
+    // S for SFTP: Ctrl+Shift+F is 查找 in a terminal.
+    shortcut!(
+        "open-sftp",
+        "app.shortcut.open_sftp",
+        Tabs,
+        &[],
+        "cmd-shift-s",
+        "ctrl-shift-s",
+        OpenFrontTerminalSftp
+    ),
+    // R as a browser reloads (issue #151). Not ⌘R or Ctrl+R: the file
+    // lists' 刷新, and in a terminal the shell's history search.
+    shortcut!(
+        "reconnect-terminal",
+        "app.shortcut.reconnect_terminal",
+        Tabs,
+        &[],
+        "cmd-alt-shift-r",
+        "ctrl-alt-shift-r",
+        ReconnectFrontTerminal
+    ),
+    // 同步浏览 in the SFTP tab in front. WinSCP's Ctrl+Alt+B shows or hides
+    // the right sidebar here: none until one is chosen.
+    shortcut!(
+        "sync-browsing",
+        "app.shortcut.sync_browsing",
+        Tabs,
+        &[],
+        "",
+        "",
+        ToggleFrontSyncBrowsing
     ),
     // Ctrl+Shift+W elsewhere, as Windows Terminal, GNOME Terminal and
     // Konsole close a tab: Ctrl+W is the shell's in a terminal (readline,
@@ -373,6 +436,26 @@ pub static SHORTCUTS: [Shortcut; 34] = [
         "ctrl-shift-k",
         ClearTerminal
     ),
+    // Through the scrollback, as in xterm, GNOME Terminal and Alacritty;
+    // one key everywhere, fn+↑ on a Mac's laptop keyboard (issue #148).
+    shortcut!(
+        "terminal-page-up",
+        "app.shortcut.terminal_page_up",
+        Terminal,
+        TERMINAL,
+        "shift-pageup",
+        "shift-pageup",
+        ScrollTerminalPageUp
+    ),
+    shortcut!(
+        "terminal-page-down",
+        "app.shortcut.terminal_page_down",
+        Terminal,
+        TERMINAL,
+        "shift-pagedown",
+        "shift-pagedown",
+        ScrollTerminalPageDown
+    ),
     // The interface zoom keys, which in a terminal size its text, as in
     // iTerm2 and Windows Terminal.
     shortcut!(
@@ -463,6 +546,17 @@ impl Shortcut {
     /// Whether it and `other` compete at the same scope: both
     /// workspace-wide, or in a key context they share. A workspace command
     /// and a terminal command may share a key, as ⌘K does in a terminal.
+    /// Whether `keys` for it go to the shell in a terminal rather than do
+    /// it: Ctrl with a letter, for a shortcut that works anywhere.
+    pub fn left_to_the_shell(&self, keys: &str) -> bool {
+        self.is_global()
+            && !self.system_wide
+            && parse_keys(keys).is_ok_and(|keystroke| is_control_character(&keystroke))
+    }
+
+    /// Whether it and `other` can be in effect at the same place: both
+    /// anywhere, or in a key context they share. Anywhere and a context
+    /// may share a key; the context's wins there, as ⌘= does in a terminal.
     /// The system's key wins everywhere.
     fn shares_scope(&self, other: &Shortcut) -> bool {
         self.system_wide
@@ -476,7 +570,7 @@ impl Shortcut {
 
     /// Each keystroke it is bound to under `keys`: one, or one per digit.
     fn keystrokes(&self, keys: &str) -> Vec<(Keystroke, usize)> {
-        let Ok(keystroke) = Keystroke::parse(keys) else {
+        let Ok(keystroke) = parse_keys(keys) else {
             return Vec::new();
         };
         if !self.numbered {
@@ -491,7 +585,7 @@ impl Shortcut {
             .collect()
     }
 
-    fn bindings(&self, overrides: &ShortcutOverrides) -> Vec<KeyBinding> {
+    fn bindings(&self, overrides: &ShortcutOverrides, cx: &App) -> Vec<KeyBinding> {
         let Some(keys) = overrides.keys(self).filter(|_| !self.system_wide) else {
             return Vec::new();
         };
@@ -503,19 +597,12 @@ impl Shortcut {
         let mut bindings = Vec::new();
         for context in contexts {
             for (keystroke, digit) in self.keystrokes(&keys) {
-                let predicate = context
-                    .and_then(|context| KeyBindingContextPredicate::parse(context).ok())
-                    .map(Rc::new);
-                if let Ok(binding) = KeyBinding::load(
-                    &keystroke.unparse(),
+                bindings.extend(load_binding(
+                    &unparse_keys(&keystroke),
                     (self.action)(digit),
-                    predicate,
-                    false,
-                    None,
-                    &DummyKeyboardMapper,
-                ) {
-                    bindings.push(binding);
-                }
+                    context,
+                    cx,
+                ));
             }
         }
         bindings
@@ -537,7 +624,7 @@ impl<'de> Deserialize<'de> for ShortcutOverrides {
                 .into_iter()
                 .filter_map(|(id, value)| match value {
                     serde_json::Value::Null => Some((id, None)),
-                    serde_json::Value::String(keys) if Keystroke::parse(&keys).is_ok() => {
+                    serde_json::Value::String(keys) if parse_keys(&keys).is_ok() => {
                         Some((id, Some(keys)))
                     }
                     _ => None,
@@ -584,7 +671,7 @@ impl ShortcutOverrides {
 }
 
 fn same_keys(a: &str, b: &str) -> bool {
-    match (Keystroke::parse(a), Keystroke::parse(b)) {
+    match (parse_keys(a), parse_keys(b)) {
         (Ok(a), Ok(b)) => same_keystroke(&a, &b),
         _ => false,
     }
@@ -666,7 +753,7 @@ pub fn check(
     {
         return Err(Refusal::NeedsModifier);
     }
-    let keys = keystroke.unparse();
+    let keys = unparse_keys(&keystroke);
     let pressed = shortcut.keystrokes(&keys);
     for other in SHORTCUTS.iter() {
         if std::ptr::eq(other, shortcut) || !other.shares_scope(shortcut) {
@@ -703,6 +790,23 @@ pub fn check(
             return Err(Refusal::Reserved);
         }
     }
+    // The terminal's own keys, as Shift+Insert pasting outside macOS, are
+    // bound after the shortcuts and would win in a terminal.
+    if shortcut.contexts.contains(&TERMINAL_KEY_CONTEXT) {
+        let action = (shortcut.action)(0);
+        let reserved = terminal_key_bindings().iter().any(|binding| {
+            let [first] = binding.keystrokes() else {
+                return false;
+            };
+            !binding.action().partial_eq(action.as_ref())
+                && pressed
+                    .iter()
+                    .any(|(pressed, _)| same_keystroke(pressed, first.inner()))
+        });
+        if reserved {
+            return Err(Refusal::Reserved);
+        }
+    }
     Ok(keys)
 }
 
@@ -728,7 +832,7 @@ fn is_editing_key(key: &str) -> bool {
 /// on macOS, Ctrl Alt Shift Win elsewhere. A numbered shortcut's key
 /// shows as 1…9.
 pub fn key_caps(keys: &str, numbered: bool) -> Vec<SharedString> {
-    let Ok(keystroke) = Keystroke::parse(keys) else {
+    let Ok(keystroke) = parse_keys(keys) else {
         return Vec::new();
     };
     let modifiers = keystroke.modifiers;
@@ -792,9 +896,10 @@ pub fn apply_shortcuts(overrides: &ShortcutOverrides, cx: &mut App) {
         .try_global::<KitBindings>()
         .map(|kit| kit.0.clone())
         .unwrap_or_default();
+    let ours = key_bindings(overrides, cx);
     cx.clear_key_bindings();
     cx.bind_keys(kit);
-    cx.bind_keys(key_bindings(overrides));
+    cx.bind_keys(ours);
     super::system_hotkey::take(overrides.keys(system_wide()).as_deref(), cx);
     cx.set_global(AppliedShortcuts(overrides.clone()));
 }
@@ -830,20 +935,20 @@ pub fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
 
 /// Ours: the shortcuts, then the keys that stay. The ones that work
 /// anywhere come first: for one key, a key context's binding added later
-/// wins there, as the terminal's ⌘K and the preview's ⌘= do.
-fn key_bindings(overrides: &ShortcutOverrides) -> Vec<KeyBinding> {
+/// wins there, as the terminal's ⌘= and the preview's do.
+fn key_bindings(overrides: &ShortcutOverrides, cx: &App) -> Vec<KeyBinding> {
     let mut bindings: Vec<KeyBinding> = SHORTCUTS
         .iter()
         .filter(|shortcut| shortcut.is_global())
-        .flat_map(|shortcut| shortcut.bindings(overrides))
+        .flat_map(|shortcut| shortcut.bindings(overrides, cx))
         .collect();
     bindings.extend(fixed_global_bindings());
-    bindings.extend(shell_keys_in_terminal(&bindings));
+    bindings.extend(shell_keys_in_terminal(&bindings, cx));
     bindings.extend(
         SHORTCUTS
             .iter()
             .filter(|shortcut| !shortcut.is_global())
-            .flat_map(|shortcut| shortcut.bindings(overrides)),
+            .flat_map(|shortcut| shortcut.bindings(overrides, cx)),
     );
     bindings.extend(fixed_context_bindings());
     bindings
@@ -852,7 +957,7 @@ fn key_bindings(overrides: &ShortcutOverrides) -> Vec<KeyBinding> {
 /// Ctrl with a letter is the shell's in a terminal (tmux's Ctrl+B,
 /// readline's Ctrl+W and Ctrl+K), so a shortcut that works anywhere leaves
 /// it there. The terminal's own shortcuts, bound after, still win in it.
-fn shell_keys_in_terminal(anywhere: &[KeyBinding]) -> Vec<KeyBinding> {
+fn shell_keys_in_terminal(anywhere: &[KeyBinding], cx: &App) -> Vec<KeyBinding> {
     anywhere
         .iter()
         .filter_map(|binding| {
@@ -860,23 +965,57 @@ fn shell_keys_in_terminal(anywhere: &[KeyBinding]) -> Vec<KeyBinding> {
                 return None;
             };
             let keystroke = keystroke.inner();
-            let modifiers = keystroke.modifiers;
-            let letter = keystroke.key.len() == 1
-                && keystroke.key.bytes().all(|byte| byte.is_ascii_lowercase());
-            (letter
-                && modifiers.control
-                && !modifiers.alt
-                && !modifiers.shift
-                && !modifiers.platform)
-                .then(|| {
-                    KeyBinding::new(
-                        &keystroke.unparse(),
-                        NoAction {},
-                        Some(TERMINAL_KEY_CONTEXT),
-                    )
-                })
+            if !is_control_character(keystroke) {
+                return None;
+            }
+            load_binding(
+                &unparse_keys(keystroke),
+                Box::new(NoAction {}),
+                Some(TERMINAL_KEY_CONTEXT),
+                cx,
+            )
         })
         .collect()
+}
+
+/// Ctrl with a letter alone: a control character in a terminal (Ctrl+T is
+/// 0x14), which every program there may use. Ctrl+Shift with a letter is
+/// the same character, so no program counts on it: the app's keys go there.
+fn is_control_character(keystroke: &Keystroke) -> bool {
+    let modifiers = keystroke.modifiers;
+    keystroke.key.len() == 1
+        && keystroke.key.bytes().all(|byte| byte.is_ascii_lowercase())
+        && modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.platform
+}
+
+/// A binding for keys known only when it is made, as the user's.
+/// `KeyBinding::new` takes only literals since gpui-pre 0.3.12; `load`
+/// reads ⌘ for this system and maps the keys as the keyboard types them.
+fn load_binding(
+    keys: &str,
+    action: Box<dyn Action>,
+    context: Option<&str>,
+    cx: &App,
+) -> Option<KeyBinding> {
+    let predicate = context
+        .and_then(|context| KeyBindingContextPredicate::parse(context).ok())
+        .map(Rc::new);
+    KeyBinding::load(keys, action, predicate, false, None, cx).ok()
+}
+
+/// `cmd-` on macOS and `ctrl-` elsewhere, then `key`: a literal, as
+/// `KeyBinding::new` takes.
+macro_rules! primary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $key)
+        } else {
+            concat!("ctrl-", $key)
+        }
+    };
 }
 
 fn fixed_global_bindings() -> Vec<KeyBinding> {
@@ -893,29 +1032,27 @@ fn fixed_global_bindings() -> Vec<KeyBinding> {
 }
 
 fn fixed_context_bindings() -> Vec<KeyBinding> {
-    #[cfg(target_os = "macos")]
-    const PRIMARY: &str = "cmd";
-    #[cfg(not(target_os = "macos"))]
-    const PRIMARY: &str = "ctrl";
-
-    let primary = |key: &str| format!("{PRIMARY}-{key}");
     let mut bindings = vec![
         KeyBinding::new(
-            &primary("s"),
+            primary!("s"),
             KubernetesAction(crate::kubernetes::KubernetesCommand::SaveYaml),
             Some(crate::kubernetes::YAML_KEY_CONTEXT),
         ),
         // Over a previewed image, the interface zoom keys zoom the image;
         // 0 and 9 as in macOS Preview.
-        KeyBinding::new(&primary("="), ZoomPreviewIn, Some(IMAGE_PREVIEW_CONTEXT)),
-        KeyBinding::new(&primary("-"), ZoomPreviewOut, Some(IMAGE_PREVIEW_CONTEXT)),
+        KeyBinding::new(primary!("="), ZoomPreviewIn, Some(IMAGE_PREVIEW_CONTEXT)),
+        KeyBinding::new(primary!("-"), ZoomPreviewOut, Some(IMAGE_PREVIEW_CONTEXT)),
         KeyBinding::new(
-            &primary("0"),
+            primary!("0"),
             ActualSizePreview,
             Some(IMAGE_PREVIEW_CONTEXT),
         ),
-        KeyBinding::new(&primary("9"), FitPreview, Some(IMAGE_PREVIEW_CONTEXT)),
+        KeyBinding::new(primary!("9"), FitPreview, Some(IMAGE_PREVIEW_CONTEXT)),
         KeyBinding::new("enter", ConnectSelected, Some(HOST_PANEL_CONTEXT)),
+        KeyBinding::new("up", SelectPreviousHostRow, Some(HOST_TREE_CONTEXT)),
+        KeyBinding::new("down", SelectNextHostRow, Some(HOST_TREE_CONTEXT)),
+        KeyBinding::new("left", CollapseSelectedGroup, Some(HOST_TREE_CONTEXT)),
+        KeyBinding::new("right", ExpandSelectedGroup, Some(HOST_TREE_CONTEXT)),
         KeyBinding::new("enter", ConnectSelected, Some(RECENT_HOSTS_CONTEXT)),
         KeyBinding::new("enter", ToggleSelectedForward, Some(FORWARD_PANEL_CONTEXT)),
         KeyBinding::new("up", SelectPreviousForward, Some(FORWARD_PANEL_CONTEXT)),
@@ -936,9 +1073,14 @@ fn fixed_context_bindings() -> Vec<KeyBinding> {
             DismissTerminalFind,
             Some(TERMINAL_FIND_KEY_CONTEXT),
         ),
+        // Back from a host's details on 状态 to the cards.
+        KeyBinding::new("escape", CloseStatusDetails, Some(STATUS_PANEL_CONTEXT)),
+        // From host to host there, as a viewer steps through its pictures.
+        KeyBinding::new("left", ShowPreviousStatusHost, Some(STATUS_PANEL_CONTEXT)),
+        KeyBinding::new("right", ShowNextStatusHost, Some(STATUS_PANEL_CONTEXT)),
         // The 查找文件 window closes as a dialog would, and as a window does.
         KeyBinding::new("escape", CloseFindFiles, Some(FIND_FILES_CONTEXT)),
-        KeyBinding::new(&primary("w"), CloseFindFiles, Some(FIND_FILES_CONTEXT)),
+        KeyBinding::new(primary!("w"), CloseFindFiles, Some(FIND_FILES_CONTEXT)),
     ];
     bindings.extend(terminal_key_bindings());
     bindings.extend(file_list_key_bindings());
@@ -950,15 +1092,9 @@ fn fixed_context_bindings() -> Vec<KeyBinding> {
 /// moving and selecting, 定位 on Return, 编辑, 下载 and 删除. Bound at the
 /// table, a level below the window, so the fields keep Return and the rest.
 fn find_results_key_bindings() -> Vec<KeyBinding> {
-    use crate::explorer::CursorMotion;
-    #[cfg(target_os = "macos")]
-    const PRIMARY: &str = "cmd";
-    #[cfg(not(target_os = "macos"))]
-    const PRIMARY: &str = "ctrl";
-
     let table = format!("{FIND_FILES_CONTEXT} > DataTable");
     let remote = true;
-    let bind = |keys: &str, command: ExplorerCommand| {
+    let bind = |keys: &'static str, command: ExplorerCommand| {
         KeyBinding::new(keys, ExplorerShortcut(command), Some(table.as_str()))
     };
     let mut bindings = vec![
@@ -971,50 +1107,47 @@ fn find_results_key_bindings() -> Vec<KeyBinding> {
         bind("cmd-backspace", ExplorerCommand::Delete { remote }),
         bind("space", ExplorerCommand::ToggleSelection { remote }),
         bind("insert", ExplorerCommand::ToggleSelection { remote }),
-        bind(
-            &format!("{PRIMARY}-a"),
-            ExplorerCommand::SelectAll { remote },
-        ),
+        bind(primary!("a"), ExplorerCommand::SelectAll { remote }),
         KeyBinding::new("left", NoAction {}, Some(table.as_str())),
         KeyBinding::new("right", NoAction {}, Some(table.as_str())),
     ];
-    for (key, motion) in [
-        ("up", CursorMotion::Up),
-        ("down", CursorMotion::Down),
-        ("pageup", CursorMotion::PageUp),
-        ("pagedown", CursorMotion::PageDown),
-        ("home", CursorMotion::Home),
-        ("end", CursorMotion::End),
-    ] {
-        for extend in [false, true] {
-            let keys = if extend {
-                format!("shift-{key}")
-            } else {
-                key.to_string()
-            };
-            bindings.push(bind(
-                &keys,
-                ExplorerCommand::MoveCursor {
-                    remote,
-                    motion,
-                    extend,
-                },
-            ));
-        }
+    for (keys, motion, extend) in cursor_motion_keys() {
+        bindings.push(bind(
+            keys,
+            ExplorerCommand::MoveCursor {
+                remote,
+                motion,
+                extend,
+            },
+        ));
     }
     bindings
+}
+
+/// The keys that move the cursor in a file list, each alone and with Shift
+/// to extend the selection.
+fn cursor_motion_keys() -> [(&'static str, crate::explorer::CursorMotion, bool); 12] {
+    use crate::explorer::CursorMotion;
+    [
+        ("up", CursorMotion::Up, false),
+        ("shift-up", CursorMotion::Up, true),
+        ("down", CursorMotion::Down, false),
+        ("shift-down", CursorMotion::Down, true),
+        ("pageup", CursorMotion::PageUp, false),
+        ("shift-pageup", CursorMotion::PageUp, true),
+        ("pagedown", CursorMotion::PageDown, false),
+        ("shift-pagedown", CursorMotion::PageDown, true),
+        ("home", CursorMotion::Home, false),
+        ("shift-home", CursorMotion::Home, true),
+        ("end", CursorMotion::End, false),
+        ("shift-end", CursorMotion::End, true),
+    ]
 }
 
 /// WinSCP's file-panel keys, bound once per pane with the side baked into the
 /// command. The movement keys are bound one level deeper, at the table, so
 /// they replace `DataTable`'s own single-row selection keys.
 fn file_list_key_bindings() -> Vec<KeyBinding> {
-    use crate::explorer::CursorMotion;
-    #[cfg(target_os = "macos")]
-    const PRIMARY: &str = "cmd";
-    #[cfg(not(target_os = "macos"))]
-    const PRIMARY: &str = "ctrl";
-
     #[cfg(target_os = "macos")]
     const OPEN_DIRECTORY: &str = "cmd-shift-o";
     #[cfg(not(target_os = "macos"))]
@@ -1026,7 +1159,7 @@ fn file_list_key_bindings() -> Vec<KeyBinding> {
         (REMOTE_FILE_LIST_CONTEXT, true),
     ] {
         let table = format!("{context} > DataTable");
-        let bind = |keys: &str, command: ExplorerCommand, context: &str| {
+        let bind = |keys: &'static str, command: ExplorerCommand, context: &str| {
             KeyBinding::new(keys, ExplorerShortcut(command), Some(context))
         };
         // 显示隐藏文件: Finder's ⌘⇧. (macOS reports it as ⌘>), WinSCP's
@@ -1067,29 +1200,22 @@ fn file_list_key_bindings() -> Vec<KeyBinding> {
         // 查找文件, as ⌘F finds in a terminal; the remote side only, as in
         // WinSCP.
         if remote {
-            bindings.push(bind(
-                &format!("{PRIMARY}-f"),
-                ExplorerCommand::FindFiles,
-                context,
-            ));
+            bindings.push(bind(primary!("f"), ExplorerCommand::FindFiles, context));
+            // Files copied in File Explorer or Finder, uploaded (issue #129);
+            // WinSCP's Shift+Insert as well outside macOS.
+            #[cfg(not(target_os = "macos"))]
+            bindings.push(bind("shift-insert", ExplorerCommand::PasteFiles, context));
+            bindings.push(bind(primary!("v"), ExplorerCommand::PasteFiles, context));
         }
         bindings.extend([
             bind("backspace", ExplorerCommand::Up { remote }, context),
-            bind(
-                &format!("{PRIMARY}-\\"),
-                ExplorerCommand::Root { remote },
-                context,
-            ),
-            bind(
-                &format!("{PRIMARY}-r"),
-                ExplorerCommand::Refresh { remote },
-                context,
-            ),
+            bind(primary!("\\"), ExplorerCommand::Root { remote }, context),
+            bind(primary!("r"), ExplorerCommand::Refresh { remote }, context),
             bind("alt-left", ExplorerCommand::Back { remote }, context),
             bind("alt-right", ExplorerCommand::Forward { remote }, context),
             // WinSCP's Ctrl+B already toggles the host panel here.
             bind(
-                &format!("{PRIMARY}-d"),
+                primary!("d"),
                 ExplorerCommand::AddBookmark { remote, path: None },
                 context,
             ),
@@ -1119,7 +1245,7 @@ fn file_list_key_bindings() -> Vec<KeyBinding> {
                 context,
             ),
             bind(
-                &format!("{PRIMARY}-a"),
+                primary!("a"),
                 ExplorerCommand::SelectAll { remote },
                 context,
             ),
@@ -1145,30 +1271,16 @@ fn file_list_key_bindings() -> Vec<KeyBinding> {
             KeyBinding::new("left", NoAction {}, Some(&table)),
             KeyBinding::new("right", NoAction {}, Some(&table)),
         ]);
-        for (key, motion) in [
-            ("up", CursorMotion::Up),
-            ("down", CursorMotion::Down),
-            ("pageup", CursorMotion::PageUp),
-            ("pagedown", CursorMotion::PageDown),
-            ("home", CursorMotion::Home),
-            ("end", CursorMotion::End),
-        ] {
-            for extend in [false, true] {
-                let keys = if extend {
-                    format!("shift-{key}")
-                } else {
-                    key.to_string()
-                };
-                bindings.push(bind(
-                    &keys,
-                    ExplorerCommand::MoveCursor {
-                        remote,
-                        motion,
-                        extend,
-                    },
-                    &table,
-                ));
-            }
+        for (keys, motion, extend) in cursor_motion_keys() {
+            bindings.push(bind(
+                keys,
+                ExplorerCommand::MoveCursor {
+                    remote,
+                    motion,
+                    extend,
+                },
+                &table,
+            ));
         }
     }
     bindings
@@ -1176,20 +1288,27 @@ fn file_list_key_bindings() -> Vec<KeyBinding> {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Action as _, KeyBinding, Keystroke, NoAction};
+    use gpui_kit::{Action as _, KeyBinding, Keystroke, NoAction, TestAppContext};
 
     use super::{
-        Refusal, SHORTCUTS, Shortcut, ShortcutOverrides, check, key_bindings, key_caps,
-        shell_keys_in_terminal,
+        Refusal, SHORTCUTS, Shortcut, ShortcutOverrides, check, key_caps, shell_keys_in_terminal,
     };
-    use crate::app::CloseActiveTab;
+    use crate::app::{CloseActiveTab, parse_keys, unparse_keys};
 
     fn shortcut(id: &str) -> &'static Shortcut {
         Shortcut::find(id).unwrap()
     }
 
     fn keys(text: &str) -> Keystroke {
-        Keystroke::parse(text).unwrap()
+        parse_keys(text).unwrap()
+    }
+
+    fn written(text: &str) -> String {
+        unparse_keys(&keys(text))
+    }
+
+    fn key_bindings(overrides: &ShortcutOverrides, cx: &mut TestAppContext) -> Vec<KeyBinding> {
+        cx.update(|cx| super::key_bindings(overrides, cx))
     }
 
     /// cmd on macOS, ctrl elsewhere, as the defaults are.
@@ -1208,7 +1327,7 @@ mod tests {
             .iter()
             .map(|binding| {
                 (
-                    binding.keystrokes()[0].inner().unparse(),
+                    unparse_keys(binding.keystrokes()[0].inner()),
                     binding.action().name().to_string(),
                     binding.predicate().map(|predicate| predicate.to_string()),
                 )
@@ -1221,6 +1340,25 @@ mod tests {
             .iter()
             .position(|(_, name, _)| name == action)
             .unwrap_or_else(|| panic!("{action} is not bound"))
+    }
+
+    /// No default would be refused if the user pressed it: none takes
+    /// another's key where both work, or one the app keeps.
+    #[test]
+    fn every_default_is_free_where_it_works() {
+        let overrides = ShortcutOverrides::default();
+        let fixed = super::fixed_global_bindings();
+        for shortcut in SHORTCUTS
+            .iter()
+            .filter(|shortcut| !shortcut.system_wide && !shortcut.default_keys().is_empty())
+        {
+            let pressed = keys(shortcut.default_keys());
+            assert!(
+                check(shortcut, &pressed, &overrides, &fixed).is_ok(),
+                "{}",
+                shortcut.id
+            );
+        }
     }
 
     #[test]
@@ -1236,11 +1374,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_defaults_bind_each_shortcut_once_and_a_context_wins_its_own_key() {
-        let bindings = described(&key_bindings(&ShortcutOverrides::default()));
+    #[gpui_kit::test]
+    fn the_defaults_bind_each_shortcut_once_and_a_context_wins_its_own_key(
+        cx: &mut TestAppContext,
+    ) {
+        let bindings = described(&key_bindings(&ShortcutOverrides::default(), cx));
         assert!(bindings.contains(&(
-            keys(&primary("n")).unparse(),
+            written(shortcut("new-host").default_keys()),
             "shellrs::NewHost".into(),
             None
         )));
@@ -1263,10 +1403,6 @@ mod tests {
         // The same key in a context is bound after the one for anywhere,
         // so it wins there.
         assert!(
-            position(&bindings, "shellrs::ClearTerminal")
-                > position(&bindings, "shellrs::FocusSearch")
-        );
-        assert!(
             position(&bindings, "shellrs::ZoomPreviewIn") > position(&bindings, "shellrs::ZoomIn")
         );
         assert!(
@@ -1274,19 +1410,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_change_rebinds_turns_off_or_goes_back() {
+    #[gpui_kit::test]
+    fn a_change_rebinds_turns_off_or_goes_back(cx: &mut TestAppContext) {
         let new_host = shortcut("new-host");
         let mut overrides = ShortcutOverrides::default();
         overrides.set(new_host, primary("j"));
-        let bindings = described(&key_bindings(&overrides));
+        let bindings = described(&key_bindings(&overrides, cx));
         assert_eq!(
             bindings[position(&bindings, "shellrs::NewHost")].0,
-            keys(&primary("j")).unparse()
+            written(&primary("j"))
         );
         overrides.disable(new_host);
         assert!(overrides.is_disabled(new_host));
-        let bindings = described(&key_bindings(&overrides));
+        let bindings = described(&key_bindings(&overrides, cx));
         assert!(
             !bindings
                 .iter()
@@ -1312,13 +1448,13 @@ mod tests {
         assert!(overrides.is_default(shortcut("close-tab")));
     }
 
-    #[test]
-    fn ctrl_with_a_letter_stays_the_shells_in_a_terminal() {
+    #[gpui_kit::test]
+    fn ctrl_with_a_letter_stays_the_shells_in_a_terminal(cx: &mut TestAppContext) {
         let mut overrides = ShortcutOverrides::default();
         overrides.set(shortcut("new-local-terminal"), "ctrl-t".into());
         overrides.set(shortcut("toggle-sidebar"), "ctrl-shift-b".into());
         overrides.set(shortcut("terminal-copy"), "ctrl-c".into());
-        let bindings = described(&key_bindings(&overrides));
+        let bindings = described(&key_bindings(&overrides, cx));
         let in_terminal = |keys: &str| {
             bindings.iter().position(|(bound, name, context)| {
                 bound == keys
@@ -1334,17 +1470,72 @@ mod tests {
         assert!(position(&bindings, "shellrs::CopyTerminal") > in_terminal("ctrl-t").unwrap());
     }
 
+    /// A key that does one thing anywhere and another in a terminal is
+    /// left only to the zoom keys, which size what they are in (字号).
+    /// Clearing a terminal and focusing the search shared ⌘K until issue
+    /// #163; no other program does that.
     #[test]
-    fn a_tab_closes_from_a_terminal_with_the_default_keys_everywhere() {
-        let close = shortcut("close-tab");
-        for keys in [close.mac, close.other] {
-            let binding = KeyBinding::new(keys, CloseActiveTab, None);
-            assert!(shell_keys_in_terminal(&[binding]).is_empty(), "{keys}");
+    fn only_the_zoom_keys_mean_another_thing_in_a_terminal() {
+        let zoom = |shortcut: &Shortcut| shortcut.id.contains("zoom");
+        for anywhere in SHORTCUTS.iter().filter(|shortcut| shortcut.is_global()) {
+            for there in SHORTCUTS.iter().filter(|shortcut| !shortcut.is_global()) {
+                for (mine, theirs) in [(anywhere.mac, there.mac), (anywhere.other, there.other)] {
+                    if !mine.is_empty() && mine == theirs {
+                        assert!(
+                            zoom(anywhere) && zoom(there),
+                            "{} and {} share {mine}",
+                            anywhere.id,
+                            there.id
+                        );
+                    }
+                }
+            }
         }
     }
 
     #[test]
-    fn the_system_wide_shortcut_has_no_key_until_one_is_chosen() {
+    fn ctrl_with_a_letter_anywhere_is_left_to_the_shell() {
+        let sidebar = shortcut("toggle-sidebar");
+        assert!(sidebar.left_to_the_shell("ctrl-b"));
+        for keys in [
+            "ctrl-shift-b",
+            "cmd-b",
+            "alt-b",
+            "ctrl-alt-b",
+            "ctrl-,",
+            "ctrl-1",
+        ] {
+            assert!(!sidebar.left_to_the_shell(keys), "{keys}");
+        }
+        // The terminal's own win there, and the system's takes the key
+        // before any terminal.
+        assert!(!shortcut("terminal-paste").left_to_the_shell("ctrl-v"));
+        assert!(!shortcut("show-hide-app").left_to_the_shell("ctrl-j"));
+        // No default is: the app's keys are ⌘ on macOS and Ctrl+Shift
+        // elsewhere, so each works in a terminal too (issue #163).
+        for shortcut in &SHORTCUTS {
+            for keys in [shortcut.mac, shortcut.other] {
+                assert!(!shortcut.left_to_the_shell(keys), "{}: {keys}", shortcut.id);
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tabs_open_and_close_from_a_terminal_with_the_default_keys_everywhere(
+        cx: &mut TestAppContext,
+    ) {
+        for id in ["close-tab", "new-local-terminal"] {
+            let tab = shortcut(id);
+            for keys in [tab.mac, tab.other] {
+                let binding = KeyBinding::new(keys, CloseActiveTab, None);
+                let shells = cx.update(|cx| shell_keys_in_terminal(&[binding], cx));
+                assert!(shells.is_empty(), "{id}: {keys}");
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_system_wide_shortcut_has_no_key_until_one_is_chosen(cx: &mut TestAppContext) {
         let show = shortcut("show-hide-app");
         let mut overrides = ShortcutOverrides::default();
         assert_eq!(overrides.keys(show), None);
@@ -1353,7 +1544,7 @@ mod tests {
         assert_eq!(overrides.keys(show).as_deref(), Some("alt-space"));
         // The system hears it, not the keymap.
         assert!(
-            !described(&key_bindings(&overrides))
+            !described(&key_bindings(&overrides, cx))
                 .iter()
                 .any(|(_, name, _)| name == "shellrs::ShowOrHideApp")
         );
@@ -1375,7 +1566,7 @@ mod tests {
                 let default = window.default_keys();
                 assert_eq!(
                     check(window, &keys(default), &ShortcutOverrides::default(), &[]),
-                    Ok(keys(default).unparse())
+                    Ok(written(default))
                 );
             } else {
                 assert_eq!(ShortcutOverrides::default().keys(window), None);
@@ -1386,15 +1577,7 @@ mod tests {
     #[test]
     fn keys_need_a_modifier_and_must_be_free_where_they_work() {
         let overrides = ShortcutOverrides::default();
-        let fixed = [KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-z"
-            } else {
-                "ctrl-z"
-            },
-            NoAction,
-            Some("Input"),
-        )];
+        let fixed = [KeyBinding::new(primary!("z"), NoAction, Some("Input"))];
         let new_host = shortcut("new-host");
         let check = |shortcut, pressed: &str| check(shortcut, &keys(pressed), &overrides, &fixed);
 
@@ -1407,6 +1590,26 @@ mod tests {
         // such a key has its own work, and Shift with an arrow selects.
         let paste = shortcut("terminal-paste");
         assert_eq!(check(paste, "shift-insert"), Ok("shift-insert".into()));
+        // Outside macOS the terminal pastes on it already, so another of its
+        // shortcuts cannot have it.
+        let clear = shortcut("terminal-clear");
+        assert_eq!(
+            check(clear, "shift-insert"),
+            if cfg!(target_os = "macos") {
+                Ok("shift-insert".into())
+            } else {
+                Err(Refusal::Reserved)
+            }
+        );
+        // And Ctrl+Insert copies there (issue #158).
+        assert_eq!(
+            check(clear, "ctrl-insert"),
+            if cfg!(target_os = "macos") {
+                Ok("ctrl-insert".into())
+            } else {
+                Err(Refusal::Reserved)
+            }
+        );
         assert_eq!(
             check(new_host, "shift-pagedown"),
             Ok("shift-pagedown".into())
@@ -1434,11 +1637,11 @@ mod tests {
         );
         assert_eq!(
             check(quick, &primary("z")),
-            Ok(keys(&primary("z")).unparse())
+            Ok(unparse_keys(&keys(&primary("z"))))
         );
         assert_eq!(
             check(shortcut("next-tab"), &primary("right")),
-            Ok(keys(&primary("right")).unparse())
+            Ok(unparse_keys(&keys(&primary("right"))))
         );
         let fixed = [KeyBinding::new("shift-home", NoAction, Some("Input"))];
         assert_eq!(
@@ -1450,7 +1653,7 @@ mod tests {
         let find = shortcut("terminal-find");
         assert_eq!(
             check(new_host, find.default_keys()),
-            Ok(keys(find.default_keys()).unparse())
+            Ok(written(find.default_keys()))
         );
         // Two of the terminal's own cannot share one.
         let clear = shortcut("terminal-clear");

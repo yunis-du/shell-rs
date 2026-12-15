@@ -10,6 +10,7 @@
 //! own language and run off the UI thread. The desktop app wraps it in a
 //! GPUI entity; the mobile apps will reach it through their bindings.
 
+mod ai_provider;
 mod credential;
 mod data;
 mod database;
@@ -26,6 +27,7 @@ mod serial_settings;
 mod snippet;
 pub mod sync;
 
+pub use ai_provider::*;
 pub use credential::*;
 pub use data::{
     ApplyError, BookmarkMeta, Change, Failure, HostData, HostEvent, KeyFileError, SecretEndpoint,
@@ -37,7 +39,8 @@ pub use forward::*;
 pub use gpui_shared_string::SharedString;
 pub use login::{
     DEFAULT_KEY_FILES, HostConnection, HostLogin, HostLoginExt, JumpLogin, LoginMethod, LoginRoute,
-    ProxyLogin, SerialLine, TelnetAutoLogin, TelnetLogin,
+    ProxyCommandLogin, ProxyLogin, RuleSend, SerialLine, TelnetAutoLogin, TelnetLogin, TelnetRule,
+    TotpLogin,
 };
 pub use mark::mark_color;
 pub use model::*;
@@ -48,4 +51,6 @@ pub use private_key::{
 pub use protocol::{Protocol, ProtocolKind, TelnetSettings};
 pub use saved_terminal::*;
 pub use serial_settings::*;
+/// What a host's `history_file` may be: see [`Host::history_file`].
+pub use shellrs_sync::is_history_file;
 pub use snippet::*;

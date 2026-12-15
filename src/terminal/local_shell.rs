@@ -225,11 +225,76 @@ fn split_command(line: &str, quoting: Quoting) -> Option<Vec<String>> {
     Some(words)
 }
 
+/// The words of a command typed into a setting (a program and its
+/// arguments), as this platform quotes them; `None` when a quote is left
+/// open.
+pub fn command_words(line: &str) -> Option<Vec<String>> {
+    split_command(line, QUOTING)
+}
+
 /// `word` as the field writes it, so `split_command` reads it back as one
 /// word: a file chosen with the system's picker. On Windows it is wrapped
 /// in double quotes when it has blanks; a path cannot have a double quote.
 pub fn quote_word(word: &str) -> String {
     quote_word_for(word, QUOTING)
+}
+
+/// What files dropped on a local terminal type (issue #181), as Terminal.app,
+/// iTerm2 and Windows Terminal do: their paths, each one word to the shell,
+/// with a space after each. Claude Code reads an image's path pasted so as
+/// the image.
+pub fn dropped_paths(paths: &[PathBuf]) -> String {
+    dropped_paths_for(paths, QUOTING)
+}
+
+fn dropped_paths_for(paths: &[PathBuf], quoting: Quoting) -> String {
+    paths
+        .iter()
+        .map(|path| dropped_path(&path.to_string_lossy(), quoting) + " ")
+        .collect()
+}
+
+/// What 插入路径 in the right sidebar's 文件 types (issue #198), as dropped
+/// files type theirs: for a Unix shell on a host, or for this computer's
+/// shells when `on_host` is false.
+pub fn typed_paths(paths: &[String], on_host: bool) -> String {
+    let quoting = if on_host { Quoting::Posix } else { QUOTING };
+    paths
+        .iter()
+        .map(|path| dropped_path(path, quoting) + " ")
+        .collect()
+}
+
+/// `path` as one word. On Unix with a backslash before each character the
+/// shell would read otherwise, as Terminal.app writes it; a line break
+/// after one would join the lines, so a path with one is in single quotes.
+/// On Windows in double quotes, unless it has only letters, digits and
+/// `\/:._-`: cmd and PowerShell treat different characters specially, and
+/// a path cannot have a double quote.
+fn dropped_path(path: &str, quoting: Quoting) -> String {
+    match quoting {
+        Quoting::Posix if path.contains(['\n', '\r']) => quote_word_for(path, quoting),
+        Quoting::Posix => {
+            let mut escaped = String::with_capacity(path.len());
+            for c in path.chars() {
+                if c.is_ascii() && !c.is_ascii_alphanumeric() && !"/._-+@%:,=".contains(c) {
+                    escaped.push('\\');
+                }
+                escaped.push(c);
+            }
+            escaped
+        }
+        Quoting::Windows => {
+            if path
+                .chars()
+                .all(|c| c.is_alphanumeric() || r"\/:._-".contains(c))
+            {
+                path.to_string()
+            } else {
+                format!("\"{path}\"")
+            }
+        }
+    }
 }
 
 fn quote_word_for(word: &str, quoting: Quoting) -> String {
@@ -469,6 +534,57 @@ mod tests {
             quote_word_for(r"C:\Program Files\Git\bin\bash.exe", Quoting::Windows),
             r#""C:\Program Files\Git\bin\bash.exe""#
         );
+    }
+
+    #[test]
+    fn dropped_files_type_their_paths_as_terminal_app_does() {
+        let paths = |paths: &[&str]| paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            dropped_paths_for(
+                &paths(&["/Users/me/截图 1.png", "/tmp/a(1)&b's.txt"]),
+                Quoting::Posix
+            ),
+            r"/Users/me/截图\ 1.png /tmp/a\(1\)\&b\'s.txt "
+        );
+        assert_eq!(
+            dropped_paths_for(
+                &paths(&[r"C:\Users\me\报告.docx", r"C:\Users\me\My File.txt"]),
+                Quoting::Windows
+            ),
+            r#"C:\Users\me\报告.docx "C:\Users\me\My File.txt" "#
+        );
+        for path in [
+            "/plain/path-1_2.3+x@y%z:w,v=u",
+            "/a b/$HOME/`id`/\"q\"/'s'/\\/!*?[]{}()<>|;&#~^\t",
+            "/two\nlines",
+        ] {
+            let typed = dropped_path(path, Quoting::Posix);
+            assert_eq!(words(&typed, Quoting::Posix), [path], "{typed}");
+        }
+    }
+
+    /// A real shell reads each path back as it was, with nothing expanded.
+    #[cfg(unix)]
+    #[test]
+    fn sh_reads_dropped_paths_back_as_they_were() {
+        let paths = [
+            "/a b/$HOME/`id`/\"q\"/'s'/\\/!*?[]{}()<>|;&#~^\t%=,+@:",
+            "/two\nlines",
+            "/文件/截图 1.png",
+        ];
+        let typed = dropped_paths_for(
+            &paths.iter().map(PathBuf::from).collect::<Vec<_>>(),
+            Quoting::Posix,
+        );
+        let output = crate::testing::sh(&format!("printf '%s\\0' {typed}"), None);
+        assert!(output.status.success());
+        let read: Vec<_> = output
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|word| !word.is_empty())
+            .map(|word| String::from_utf8(word.to_vec()).unwrap())
+            .collect();
+        assert_eq!(read, paths);
     }
 
     #[test]

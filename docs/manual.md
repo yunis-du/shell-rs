@@ -1,5 +1,7 @@
 # ShellRS user manual
 
+> This guide retains the fork’s split panes, quick snippets and global encoding instructions. See the [current manual](manual/en/index.md) for new features and shortcuts. A non-UTF-8 host encoding takes priority over the global setting.
+
 [Back to README](../README.md) · [简体中文](manual.zh.md)
 
 An SSH host manager built on GPUI Kit, with saved hosts and groups, login credentials that several hosts can share, local terminals, multiple SSH terminals, a WinSCP-style dual-pane SFTP browser and SSH port forwarding.

@@ -144,8 +144,8 @@ impl TerminalStatus {
     }
 }
 
-/// 终端 → 终端交互: mouse behavior, cursor defaults and character encoding. A
-/// global, set from the settings, because terminals do not depend on them.
+/// 终端 → 终端交互: mouse behavior, the default cursor, and whether closing
+/// a tab asks. A global, set from the settings, because terminals do not depend on them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -153,16 +153,21 @@ pub struct TerminalInteraction {
     /// 选中复制: what a selection takes in goes to the clipboard once the
     /// mouse lets go. Off until the user turns it on.
     pub copy_on_select: bool,
-    /// 双击选中复制: copy the word selected by a double-click.
     pub copy_on_double_click: bool,
-    /// 右键行为.
-    pub right_click: RightClick,
+    /// 右键行为: the menu, unless the user chooses otherwise.
+    pub right_click: ClickAction,
+    /// 中键行为 (PR #180): nothing, unless the user chooses otherwise.
+    pub middle_click: ClickAction,
     /// The default shape; a terminal program can request its own.
     pub cursor_style: TerminalCursorStyle,
     /// Blink by default, unless a program chooses otherwise.
     pub cursor_blinking: bool,
     /// The character encoding new connections use for terminal text.
     pub encoding: super::TerminalEncoding,
+    /// 关闭标签前确认 (issue #205): ask before closing a terminal or an SFTP
+    /// tab, which the workspace does. On unless turned off; a running
+    /// transfer and unsaved files are asked about either way.
+    pub confirm_close: bool,
 }
 
 impl Default for TerminalInteraction {
@@ -170,10 +175,12 @@ impl Default for TerminalInteraction {
         Self {
             copy_on_select: false,
             copy_on_double_click: true,
-            right_click: RightClick::default(),
+            encoding: Default::default(),
+            right_click: ClickAction::Menu,
+            middle_click: ClickAction::Nothing,
             cursor_style: TerminalCursorStyle::default(),
             cursor_blinking: true,
-            encoding: super::TerminalEncoding::default(),
+            confirm_close: true,
         }
     }
 }
@@ -208,16 +215,16 @@ impl TerminalCursorStyle {
     }
 }
 
-/// What right-clicking in a terminal does. A program that asked for the
-/// mouse never hears the right button.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What clicking a button in a terminal does: 右键行为 or 中键行为. A
+/// program that asked for the mouse hears the button instead, unless Shift
+/// is held, as in xterm (issue #89).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RightClick {
+pub enum ClickAction {
     /// 无动作.
     Nothing,
     /// 粘贴: the clipboard, as ⌘V does.
     Paste,
     /// 显示菜单: copy, paste, find, clear and the owner's commands.
-    #[default]
     Menu,
 }

@@ -221,7 +221,7 @@ impl Remote for Rz {
 struct Talk {
     screen: Vec<u8>,
     notes: Vec<Note>,
-    asked: Vec<ZmodemDirection>,
+    asked: Vec<TransferDirection>,
 }
 
 impl Talk {
@@ -314,7 +314,7 @@ fn a_header_is_found_whole_or_across_chunks() {
     let (screen, found) = detector.scan(b"rz waiting to receive.**\x18B0100000023be50\r\x8a\x11");
     assert_eq!(screen, b"rz waiting to receive.**");
     let (direction, session) = found.unwrap();
-    assert_eq!(direction, ZmodemDirection::Upload);
+    assert_eq!(direction, TransferDirection::Upload);
     assert!(session.starts_with(b"**\x18B0100000023be50"));
 
     // Split after the ZDLE: held back until the rest decides.
@@ -323,7 +323,7 @@ fn a_header_is_found_whole_or_across_chunks() {
     let (screen, found) = detector.scan(b"B00000000000000\r\x8a\x11");
     assert!(screen.is_empty());
     let (direction, session) = found.unwrap();
-    assert_eq!(direction, ZmodemDirection::Download);
+    assert_eq!(direction, TransferDirection::Download);
     assert_eq!(session, b"**\x18B00000000000000\r\x8a\x11");
 
     // Not a header after all: what was held shows.
@@ -356,7 +356,7 @@ fn sz_files_land_in_the_folder_chosen() {
         Some(ZmodemReply::Folder(folder.path().to_path_buf())),
     );
 
-    assert_eq!(shown.asked, [ZmodemDirection::Download]);
+    assert_eq!(shown.asked, [TransferDirection::Download]);
     // The name taken gets a number; a path keeps only its last part.
     assert_eq!(
         std::fs::read(folder.path().join("a.txt")).unwrap(),
@@ -379,7 +379,11 @@ fn sz_files_land_in_the_folder_chosen() {
     assert_eq!(done, [("a (1).txt", 5000), ("b.bin", 70_000), ("empty", 0)]);
     assert!(matches!(
         shown.notes.first(),
-        Some(Note::Started(ZmodemDirection::Download, Some(_)))
+        Some(Note::Started(
+            TransferProtocol::Zmodem,
+            TransferDirection::Download,
+            Some(_)
+        ))
     ));
     // The prompt after it shows; the sender's `OO` does not.
     assert_eq!(shown.screen(), "rz\r**$ ");
@@ -456,7 +460,7 @@ fn rz_takes_the_files_chosen_and_keeps_the_ones_it_has() {
         Some(ZmodemReply::Files(files)),
     );
 
-    assert_eq!(shown.asked, [ZmodemDirection::Upload]);
+    assert_eq!(shown.asked, [TransferDirection::Upload]);
     assert!(rz.done);
     assert_eq!(
         rz.received,
@@ -480,6 +484,17 @@ fn rz_takes_the_files_chosen_and_keeps_the_ones_it_has() {
 /// time passing as the bytes go. Gives what was shown, every byte sent,
 /// and the most sent before the other end answered.
 fn upload_over(rate: f64, content: &[u8]) -> (Rz, Talk, Vec<u8>, usize) {
+    upload_through(rate, content, None, <[u8]>::to_vec)
+}
+
+/// [`upload_over`], with `rz` saying `zrinit` first instead of its own,
+/// and what is sent to it going through `link`.
+fn upload_through(
+    rate: f64,
+    content: &[u8],
+    zrinit: Option<Vec<u8>>,
+    mut link: impl FnMut(&[u8]) -> Vec<u8>,
+) -> (Rz, Talk, Vec<u8>, usize) {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("up");
     std::fs::write(&path, content).unwrap();
@@ -489,6 +504,9 @@ fn upload_over(rate: f64, content: &[u8]) -> (Rz, Talk, Vec<u8>, usize) {
     let (mut sent, mut most) = (Vec::new(), 0);
     let mut now = Instant::now();
     let mut to_us = rz.start();
+    if let Some(zrinit) = zrinit {
+        to_us = [&b"rz waiting to receive."[..], &zrinit].concat();
+    }
     for _ in 0..100_000 {
         let fed = zmodem.feed(&to_us, now, true);
         let ask = fed.ask;
@@ -509,7 +527,7 @@ fn upload_over(rate: f64, content: &[u8]) -> (Rz, Talk, Vec<u8>, usize) {
         }
         most = most.max(to_remote.len());
         sent.extend_from_slice(&to_remote);
-        to_us = rz.pump(&to_remote);
+        to_us = rz.pump(&link(&to_remote));
         if to_us.is_empty() && to_remote.is_empty() {
             break;
         }
@@ -517,9 +535,73 @@ fn upload_over(rate: f64, content: &[u8]) -> (Rz, Talk, Vec<u8>, usize) {
     (rz, shown, sent, most)
 }
 
+/// A ZRINIT hex header with `flags` (ZF0), as lrzsz's `rz` writes it.
+fn zrinit(flags: u8) -> Vec<u8> {
+    let header = [1, 0, 0, 0, flags];
+    let mut crc: u16 = 0;
+    for byte in header {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 == 0 {
+                crc << 1
+            } else {
+                (crc << 1) ^ 0x1021
+            };
+        }
+    }
+    let mut out = b"**\x18B".to_vec();
+    for byte in header {
+        out.extend(format!("{byte:02x}").bytes());
+    }
+    out.extend(format!("{crc:04x}").bytes());
+    out.extend(b"\r\x8a\x11");
+    out
+}
+
+/// Where `sent` has an LF but not after a CR: a hex header's line end.
+fn bare_line_feeds(sent: &[u8]) -> Vec<usize> {
+    (0..sent.len())
+        .filter(|&at| sent[at] == b'\n' && (at == 0 || sent[at - 1] != b'\r'))
+        .collect()
+}
+
+/// What OpenSSH's client passes on of what it is given to send, with its
+/// escapes: a `~` after a line end waits for the next byte; `~~` goes as
+/// one `~`, `~.` closes the connection, its other commands are taken, and
+/// any other byte goes with the `~` before it.
+fn through_openssh() -> impl FnMut(&[u8]) -> Vec<u8> {
+    let (mut line_start, mut tilde, mut closed) = (true, false, false);
+    move |bytes| {
+        let mut passed = Vec::new();
+        for &byte in bytes {
+            if closed {
+                break;
+            }
+            if std::mem::take(&mut tilde) {
+                match byte {
+                    b'.' => {
+                        closed = true;
+                        break;
+                    }
+                    b'?' | b'&' | b'#' | b'B' | b'C' | b'R' | b'V' | b'v' | 0x1a => continue,
+                    b'~' => {}
+                    _ => passed.push(b'~'),
+                }
+            } else if line_start && byte == b'~' {
+                tilde = true;
+                continue;
+            }
+            line_start = byte == b'\r' || byte == b'\n';
+            passed.push(byte);
+        }
+        passed
+    }
+}
+
 #[test]
-fn an_upload_sends_no_bare_nul() {
-    // busybox's telnetd drops a NUL that ends what it reads.
+fn an_upload_sends_no_bare_nul_or_line_feed() {
+    // busybox's telnetd drops a NUL that ends what it reads; OpenSSH's
+    // client takes a `~` after a line end.
     let content = data(20_000, 3);
     let (rz, shown, sent, _) = upload_over(1e9, &content);
     assert_eq!(
@@ -529,6 +611,123 @@ fn an_upload_sends_no_bare_nul() {
         shown.last()
     );
     assert!(!sent.contains(&0));
+    assert_eq!(bare_line_feeds(&sent), Vec::<usize>::new());
+    // The hex headers' line ends stay as they are.
+    assert!(sent.windows(2).any(|pair| pair == b"\r\n"));
+}
+
+#[test]
+fn an_upload_goes_whole_through_a_second_ssh() {
+    // `rz` behind OpenSSH's client (ssh on to another machine there), the
+    // file holding what it takes as its escapes.
+    let mut content = data(20_000, 3);
+    for (at, escape) in [
+        (2_000, &b"\n~?"[..]),
+        (6_000, b"\n~~"),
+        (9_000, b"\r~C"),
+        (14_000, b"\n~."),
+    ] {
+        content[at..at + escape.len()].copy_from_slice(escape);
+    }
+    let (rz, shown, _, _) = upload_through(1e9, &content, None, through_openssh());
+    assert_eq!(
+        rz.received,
+        [("up".to_string(), content)],
+        "{:?}",
+        shown.last()
+    );
+}
+
+#[test]
+fn rz_e_gets_every_control_character_escaped() {
+    assert!(zrinit(0x23).starts_with(b"**\x18B0100000023be50"));
+    // lrzsz's `rz -e` drops a control character that comes as it is; a
+    // hex header's line end it reads apart.
+    let drop_controls = |bytes: &[u8]| -> Vec<u8> {
+        bytes
+            .iter()
+            .copied()
+            .filter(|byte| byte & 0x60 != 0 || matches!(*byte, CAN | b'\r' | b'\n' | XON))
+            .collect()
+    };
+    let content = data(20_000, 3);
+    // ESCCTL, with what lrzsz's `rz` says besides; zmodem2's says it no
+    // more after the first file, and it stays.
+    let (rz, shown, sent, _) = upload_through(1e9, &content, Some(zrinit(0x63)), drop_controls);
+    assert_eq!(
+        rz.received,
+        [("up".to_string(), content)],
+        "{:?}",
+        shown.last()
+    );
+    let as_they_are: Vec<_> = (0..sent.len())
+        .filter(|&at| sent[at] & 0x60 == 0 && !matches!(sent[at], CAN | b'\r' | XON))
+        .filter(|&at| sent[at] != b'\n' || at == 0 || sent[at - 1] != b'\r')
+        .collect();
+    assert_eq!(as_they_are, Vec::<usize>::new());
+}
+
+#[test]
+fn escaping_reads_zrinit_across_chunks_and_leaves_zmodem2_framing() {
+    let mut escaping = Escaping::default();
+    let mut wire = Vec::new();
+    // A hex header goes as it is, its line end split or not.
+    escaping.put(&mut wire, b"**\x18B0900000000a87c\r");
+    escaping.put(&mut wire, b"\n\x11");
+    assert_eq!(wire, b"**\x18B0900000000a87c\r\n\x11");
+    wire.clear();
+    escaping.put(&mut wire, b"a\nb\0c\x01\x18\x4d");
+    assert_eq!(wire, b"a\x18Jb\x18@c\x01\x18\x4d");
+
+    // No ESCCTL, then one split across chunks.
+    escaping.hear(&zrinit(0x23));
+    assert!(!escaping.controls);
+    let asked = zrinit(0x63);
+    escaping.hear(&asked[..9]);
+    assert!(!escaping.controls);
+    escaping.hear(&asked[9..]);
+    assert!(escaping.controls);
+    escaping.hear(&zrinit(0x23));
+    assert!(escaping.controls, "asked for the rest of the session");
+
+    wire.clear();
+    escaping.put(&mut wire, b"\x01\x1d\x98\x7e\x18\x4d\r\n\x11");
+    assert_eq!(wire, b"\x18A\x18]\x18\xd8\x7e\x18\x4d\r\n\x11");
+    // The cancel sequence's backspaces stay.
+    escaping.cancelling = true;
+    wire.clear();
+    escaping.put(&mut wire, &ABORT);
+    assert_eq!(wire, ABORT);
+}
+
+#[test]
+fn an_upload_garbled_the_same_way_each_time_is_given_up() {
+    let mut content = data(30_000, 5);
+    content[10_000..10_006].copy_from_slice(b"GARBLE");
+    // A link that drops a byte of it, every time.
+    let mut matched = 0;
+    let garble = move |bytes: &[u8]| -> Vec<u8> {
+        let mut passed = Vec::new();
+        for &byte in bytes {
+            matched = if byte == b"GARBLE"[matched] {
+                matched + 1
+            } else {
+                usize::from(byte == b'G')
+            };
+            if matched == 6 {
+                matched = 0;
+                continue;
+            }
+            passed.push(byte);
+        }
+        passed
+    };
+    let (rz, shown, sent, _) = upload_through(1e9, &content, None, garble);
+    assert_eq!(shown.last(), Some(&Note::Failed(Failure::Garbled)));
+    // Given up before zmodem2's `rz` stopped asking (after 10), and its
+    // CANs come last of what was sent.
+    assert!(sent.ends_with(&ABORT), "{:?}", &sent[sent.len() - 30..]);
+    assert!(rz.received.is_empty());
 }
 
 #[test]
@@ -582,7 +781,7 @@ fn files_dropped_go_to_the_rz_typed_for_them_without_asking() {
     let mut rz = Rz::new(None);
     let first = rz.start();
     let shown = converse(&mut zmodem, &mut rz, first, Some(ZmodemReply::Declined));
-    assert_eq!(shown.asked, [ZmodemDirection::Upload]);
+    assert_eq!(shown.asked, [TransferDirection::Upload]);
 }
 
 #[test]
@@ -590,7 +789,7 @@ fn declining_cancels_the_other_end() {
     let mut zmodem = Zmodem::default();
     let now = Instant::now();
     let fed = zmodem.feed(&Sz::new(&[("a", b"a")]).start(), now, true);
-    assert_eq!(fed.ask, Some(ZmodemDirection::Download));
+    assert_eq!(fed.ask, Some(TransferDirection::Download));
     assert!(zmodem.active());
 
     let fed = zmodem.control(ZmodemControl::Reply(ZmodemReply::Declined), now);
@@ -768,7 +967,7 @@ fn notes_read_as_lines_and_progress_stays_on_one() {
     let progress = Note::Progress {
         name: "backup.tar.gz".into(),
         done: 23 * 1024 * 1024,
-        size: 51 * 1024 * 1024,
+        size: Some(51 * 1024 * 1024),
         rate: 3 * 1024 * 1024,
     };
     assert_eq!(
@@ -784,7 +983,7 @@ fn notes_read_as_lines_and_progress_stays_on_one() {
     assert!(narrow.trim_start_matches("\r\x1b[K").width() < 44);
 
     let done = Note::Done {
-        direction: ZmodemDirection::Upload,
+        direction: TransferDirection::Upload,
         name: "a.txt".into(),
         size: 2048,
         rate: 1024,
@@ -794,9 +993,26 @@ fn notes_read_as_lines_and_progress_stays_on_one() {
         "\r\x1b[Ka.txt  100%  2.00 KB  1.00 KB/s  已上传\r\n"
     );
     assert_eq!(
-        Note::Started(ZmodemDirection::Upload, None).render(80),
+        Note::Started(TransferProtocol::Zmodem, TransferDirection::Upload, None).render(80),
         "\r\x1b[K正在用 ZMODEM 上传，按 Ctrl+C 取消\r\n"
     );
+    assert_eq!(
+        Note::Started(
+            TransferProtocol::Xmodem,
+            TransferDirection::Download,
+            Some("/tmp/u-boot.bin".into())
+        )
+        .render(80),
+        "\r\x1b[K正在用 XMODEM 下载到 /tmp/u-boot.bin，按 Ctrl+C 取消\r\n"
+    );
+    // An XMODEM download has no size to go by.
+    let no_size = Note::Progress {
+        name: "u-boot.bin".into(),
+        done: 3 * 1024,
+        size: None,
+        rate: 1024,
+    };
+    assert_eq!(no_size.render(80), "\r\x1b[Ku-boot.bin  3.00 KB  1.00 KB/s");
     assert_eq!(Note::Cancelled.render(80), "\r\x1b[K已取消\r\n");
 }
 
@@ -815,7 +1031,11 @@ fn the_lines_show_between_the_output_around_them() {
         fed.shown[..2],
         [
             Shown::Output(b"rz waiting to receive.**".to_vec()),
-            Shown::Note(Note::Started(ZmodemDirection::Upload, None)),
+            Shown::Note(Note::Started(
+                TransferProtocol::Zmodem,
+                TransferDirection::Upload,
+                None
+            )),
         ]
     );
     // Its last line, then the prompt after it.
@@ -860,7 +1080,15 @@ mod lrzsz {
     /// A shell in /tmp of a container with lrzsz, waited for until it
     /// shows its prompt.
     fn start() -> (Pty, Container) {
+        start_with("lrzsz", "true")
+    }
+
+    /// [`start`], with `packages` installed and `setup` run first.
+    fn start_with(packages: &str, setup: &str) -> (Pty, Container) {
         let container = Container::named();
+        let script = format!(
+            "apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq {packages} >/dev/null 2>&1; {setup}; echo READY; exec sh"
+        );
         let pty = pty(&[
             "docker",
             "run",
@@ -874,12 +1102,12 @@ mod lrzsz {
             "debian:stable-slim",
             "sh",
             "-c",
-            "apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq lrzsz >/dev/null 2>&1; echo READY; exec sh",
+            &script,
         ]);
         let started = Instant::now();
         let mut seen = String::new();
         while !seen.contains("READY") {
-            assert!(started.elapsed() < Duration::from_secs(120), "{seen}");
+            assert!(started.elapsed() < Duration::from_secs(300), "{seen}");
             if let Ok(bytes) = pty.output.recv_timeout(Duration::from_millis(100)) {
                 seen.push_str(&String::from_utf8_lossy(&bytes));
             }
@@ -1053,6 +1281,77 @@ mod lrzsz {
             !screen.contains("^X") && !after.contains("^X"),
             "{screen}{after}"
         );
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn rz_behind_a_second_ssh_and_rz_e_take_files_whole() {
+        // The shell in the container ssh's on to the container itself, and
+        // `rz` runs behind OpenSSH's client, whose escapes (a `~` after a
+        // line end) are on: issue #193.
+        let (mut pty, _container) = start_with(
+            "lrzsz openssh-server openssh-client",
+            "mkdir -p /run/sshd -m 700 /root/.ssh && ssh-keygen -A >/dev/null && /usr/sbin/sshd \
+             && ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/id_ed25519 \
+             && cat /root/.ssh/id_ed25519.pub >> /root/.ssh/authorized_keys",
+        );
+        pty.write(b"ssh -o StrictHostKeyChecking=no -o LogLevel=ERROR localhost\r");
+        talk_plain(&mut pty, "cd /tmp; echo IN''SIDE\r", "INSIDE");
+        let mut zmodem = Zmodem::default();
+        let folder = tempfile::tempdir().unwrap();
+
+        // What the client takes as its escapes, in the file.
+        let mut content = data(300_000, 19);
+        for (at, escape) in [
+            (10_000, &b"\n~?"[..]),
+            (50_000, b"\n~~"),
+            (90_000, b"\n~#"),
+            (130_000, b"\n~B"),
+            (170_000, b"\r~."),
+            (250_000, b"\n~."),
+        ] {
+            content[at..at + escape.len()].copy_from_slice(escape);
+        }
+        let nested = folder.path().join("nested");
+        std::fs::write(&nested, &content).unwrap();
+        let (_, notes) = talk(
+            &mut pty,
+            &mut zmodem,
+            "rz; echo NE''STED\r",
+            Some(ZmodemReply::Files(vec![nested])),
+            None,
+            "NESTED",
+        );
+        assert!(
+            notes.iter().any(|note| matches!(note, Note::Done { .. })),
+            "{notes:?}"
+        );
+
+        // `rz -e`: lrzsz's drops any control character that is not
+        // escaped.
+        let escaped = folder.path().join("escaped");
+        std::fs::write(&escaped, data(300_000, 23)).unwrap();
+        let (_, notes) = talk(
+            &mut pty,
+            &mut zmodem,
+            "rz -e; echo ES''CAPED\r",
+            Some(ZmodemReply::Files(vec![escaped])),
+            None,
+            "ESCAPED",
+        );
+        assert!(
+            notes.iter().any(|note| matches!(note, Note::Done { .. })),
+            "{notes:?}"
+        );
+
+        // Both whole, and still behind the second ssh.
+        let screen = talk_plain(
+            &mut pty,
+            "sha256sum nested escaped; echo via-${SSH_CONNECTION:+ssh}-end\r",
+            "via-ssh-end",
+        );
+        assert_eq!(printed_hash(&screen, "nested"), sha256(&content));
+        assert_eq!(printed_hash(&screen, "escaped"), sha256(&data(300_000, 23)));
     }
 
     /// busybox's telnetd (Debian's static busybox has it) in a container

@@ -1,7 +1,8 @@
 // The Swift interface builds, in Swift 6, and works: a core keeps a host
 // with its password in the app's keychain, makes a key credential, checks
-// sync's forms, and connects to a closed port and fails, typed as the
-// network. `run.sh` runs it.
+// sync's forms, reads 状态's answer from a host that is not Linux, and
+// connects to a closed port and fails, typed as the network. `run.sh` runs
+// it.
 import Foundation
 import ShellRSCore
 
@@ -83,6 +84,45 @@ do {
     check(false, "a bad address passed")
 } catch LoginProblem.UrlInvalid {}
 check(core.sync().status().location == nil, "sync is on")
+// A setup code is told from other text, and a newer one from a bad one.
+check(!isSyncSetupCode(text: "https://example.com/"), "an address passed for a setup code")
+check(isSyncSetupCode(text: "shellrs-sync:U1JTQwI"), "a setup code was not seen")
+do {
+    try checkSyncSetupCode(code: "shellrs-sync:U1JTQwI")
+    check(false, "a newer setup code passed")
+} catch SyncFailure.SetupCodeTooNew {}
+do {
+    _ = try await core.sync().setupCode()
+    check(false, "a setup code without sync")
+} catch SyncFailure.NotSetUp {}
+do {
+    try await core.sync().joinWithSetupCode(code: "not a code", password: "a sync password")
+    check(false, "joined with no setup code")
+} catch SyncFailure.BadSetupCode {}
+// The Android app's updates: the same interface, nothing unsigned believed.
+check(
+    androidUpdateManifestUrl(channel: .stable) == "https://dl.shellrs.com/update/android/v1/stable.json",
+    "the manifest moved")
+do {
+    _ = try checkAndroidUpdate(
+        envelope: Data("{}".utf8), channel: .stable, current: "0.1.0", draw: 0.5, extraKeys: [])
+    check(false, "an unsigned manifest passed")
+} catch UpdateFailure.BadManifest {}
+
+// 状态's readings: what to ask for, and what a host that is not Linux says.
+let reader = StatusReader()
+reader.setDetails(shown: true)
+let request = reader.request(nowMs: 1_000)
+check(
+    request.parts == StatusParts(system: true, disks: true, details: true, services: true),
+    "not everything asked for")
+check(request.command.hasPrefix("sh -c '"), "not one sh -c")
+check(
+    reader.read(parts: request.parts, output: Data("@@unsupported\nDarwin\n".utf8), nowMs: 1_000)
+        == .unsupported(system: "Darwin"),
+    "a Mac read as Linux")
+check(reader.status().snapshot == nil, "a snapshot out of nowhere")
+check(loadLevel(percent: 90) == .critical, "90% is not critical")
 
 // Nothing listens on port 1.
 let connection = core.connect(

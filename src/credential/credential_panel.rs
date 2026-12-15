@@ -1,12 +1,13 @@
 use std::{cell::Cell, collections::HashSet, rc::Rc};
 
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
     button::Button,
     h_flex,
     input::{Input, InputEvent, InputState},
     list::ListItem,
-    menu::{ContextMenuExt as _, PopupMenu},
+    menu::PopupMenu,
     scroll::ScrollableElement as _,
     v_flex,
 };
@@ -128,10 +129,6 @@ impl CredentialPanel {
         }
         self.known = current.into_iter().collect();
         cx.notify();
-    }
-
-    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.update(cx, |input, cx| input.focus(window, cx));
     }
 
     /// The credential the list has selected, if it is still there.

@@ -8,7 +8,7 @@ use super::{
     TransferProgress, TransferQuestion, describe_disconnect, describe_reason, describe_reason_link,
 };
 use crate::{
-    connection::{ConnectionPrompt, Latency},
+    connection::{ConnectionPrompt, Latency, LogEntry, RememberedSecrets},
     host::HostLogin,
     ssh::{SftpChannel, SshConnector},
     terminal::TerminalChannels,
@@ -29,7 +29,15 @@ pub enum SftpEvent {
         home: RemotePath,
     },
     Disconnected(String),
+    /// The login failed on a server of old algorithms only, which it did
+    /// not offer (issue #4). Sent just before the `Disconnected` that says
+    /// so.
+    NeedsLegacyAlgorithms,
     Prompt(ConnectionPrompt),
+    /// What happened on the way to the host: the server's banner, which
+    /// the tab shows while it connects (issue #212), and the steps of the
+    /// login.
+    Log(LogEntry),
     Listed {
         request_id: u64,
         result: Result<DirectoryListing, String>,
@@ -37,6 +45,10 @@ pub enum SftpEvent {
     Operated {
         request_id: u64,
         result: Result<(), String>,
+    },
+    Resolved {
+        request_id: u64,
+        result: Result<RemotePath, String>,
     },
     FileRead {
         request_id: u64,
@@ -49,6 +61,12 @@ pub enum SftpEvent {
     BytesRead {
         request_id: u64,
         result: Result<FileBytes, ReadFailure>,
+    },
+    /// A file copied to this computer for a program here to open, with the
+    /// stamp it had on the server.
+    FileFetched {
+        request_id: u64,
+        result: Result<FileStamp, ReadFailure>,
     },
     Progress(TransferProgress),
     Question(TransferQuestion),
@@ -69,8 +87,10 @@ pub trait SftpTransport: Send + 'static {
 /// Where a worker's SFTP channel comes from.
 #[derive(Clone)]
 pub enum SftpRoute {
-    /// A connection of its own, logged in for the SFTP tab.
-    Login,
+    /// A connection of its own, logged in for the SFTP tab with what the tab
+    /// was typed and kept: given what the tab it was opened from was, and
+    /// keeping what it is typed itself (issue #156).
+    Login(RememberedSecrets),
     /// A channel beside the shell of a remote terminal, on whichever
     /// connection the terminal has: the right sidebar's 文件. No login and
     /// no questions; it is up when the terminal is.
@@ -100,15 +120,21 @@ impl SshSftpTransportProvider {
 }
 impl SftpTransportProvider for SshSftpTransportProvider {
     fn create(&self, login: &HostLogin, route: SftpRoute) -> Box<dyn SftpTransport> {
-        let route = match route {
-            SftpRoute::Login => engine::SftpRoute::Login(login.clone()),
-            SftpRoute::Terminal(channels) => engine::SftpRoute::Channel {
-                endpoint: login.endpoint(),
-                opener: Arc::new(channels),
-            },
+        let (route, connector) = match route {
+            SftpRoute::Login(remembered) => (
+                engine::SftpRoute::Login(login.clone()),
+                self.connector.remembering(&remembered),
+            ),
+            SftpRoute::Terminal(channels) => (
+                engine::SftpRoute::Channel {
+                    endpoint: login.endpoint(),
+                    opener: Arc::new(channels),
+                },
+                self.connector.clone(),
+            ),
         };
         Box::new(SshSftpTransport(SftpWorker::new(
-            self.connector.clone(),
+            connector,
             route,
             self.resume_dir.clone(),
             self.download_resume_dir.clone(),
@@ -125,7 +151,14 @@ impl SftpTransport for SshSftpTransport {
         events: Sender<SftpEvent>,
     ) -> Result<()> {
         // Worded here, on the worker's thread, as each event happens.
-        let events = EventSink::new(move |event| events.try_send(app_event(event)).is_ok());
+        let events = EventSink::new(move |event| {
+            if let EngineEvent::Disconnected(engine::Disconnect::LoginFailed(reason)) = &event
+                && crate::ssh::host_needs_legacy_algorithms(reason.error())
+            {
+                let _ = events.try_send(SftpEvent::NeedsLegacyAlgorithms);
+            }
+            events.try_send(app_event(event)).is_ok()
+        });
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -140,11 +173,16 @@ fn app_event(event: EngineEvent) -> SftpEvent {
         EngineEvent::Connected { home } => SftpEvent::Connected { home },
         EngineEvent::Disconnected(why) => SftpEvent::Disconnected(describe_disconnect(&why)),
         EngineEvent::Prompt(prompt) => SftpEvent::Prompt(prompt),
+        EngineEvent::Log(entry) => SftpEvent::Log(entry),
         EngineEvent::Listed { request_id, result } => SftpEvent::Listed {
             request_id,
             result: result.map_err(|why| describe_reason(&why)),
         },
         EngineEvent::Operated { request_id, result } => SftpEvent::Operated {
+            request_id,
+            result: result.map_err(|why| describe_reason(&why)),
+        },
+        EngineEvent::Resolved { request_id, result } => SftpEvent::Resolved {
             request_id,
             result: result.map_err(|why| describe_reason(&why)),
         },
@@ -157,6 +195,10 @@ fn app_event(event: EngineEvent) -> SftpEvent {
             result: result.map_err(|failure| failure.map_failed(|why| describe_reason(&why))),
         },
         EngineEvent::BytesRead { request_id, result } => SftpEvent::BytesRead {
+            request_id,
+            result: result.map_err(|failure| failure.map_failed(|why| describe_reason(&why))),
+        },
+        EngineEvent::FileFetched { request_id, result } => SftpEvent::FileFetched {
             request_id,
             result: result.map_err(|failure| failure.map_failed(|why| describe_reason(&why))),
         },

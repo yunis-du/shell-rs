@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::clock::{Hlc, after};
 use crate::merge::join;
 use crate::record::{Body, RawRecord, RecordSet};
-use crate::wire::{self, Auth, RecordData, Route, SnippetScope};
+use crate::wire::{self, Auth, RecordData, Route, SnippetScope, login_rule_secret_owner};
 use crate::{DeviceId, FORMAT, Kind, RecordKey, Version};
 
 /// Repair `set` until nothing points at a deletion, each repair `device`'s,
@@ -96,6 +96,7 @@ pub(crate) fn repairs(set: &RecordSet) -> Vec<(RecordKey, Body)> {
                     // went with it, and the user fills in their own.
                     host.auth = Auth::Password;
                     host.credential = None;
+                    host.credential_username = None;
                     host.username = Some(String::new());
                     changed = true;
                 }
@@ -126,10 +127,16 @@ pub(crate) fn repairs(set: &RecordSet) -> Vec<(RecordKey, Body)> {
                     changed = true;
                 }
             }
-            // A credential's own secrets go with it.
+            // A credential's own secrets go with it, as a host's go with it.
             RecordData::CredentialPassword(_)
             | RecordData::Passphrase(_)
             | RecordData::PrivateKey(_) => delete = deleted(Kind::Credential, &record.key.id),
+            RecordData::Totp(_) => delete = deleted(Kind::Host, &record.key.id),
+            RecordData::LoginRulePassword(_) => {
+                delete = login_rule_secret_owner(&record.key.id)
+                    .is_some_and(|(host, _)| deleted(Kind::Host, host));
+            }
+            RecordData::AiKey(_) => delete = deleted(Kind::AiProvider, &record.key.id),
             RecordData::SnippetCategory(category) => {
                 let gone = category.parent.as_deref().is_some_and(|parent| {
                     deleted(Kind::SnippetCategory, parent)
@@ -140,7 +147,10 @@ pub(crate) fn repairs(set: &RecordSet) -> Vec<(RecordKey, Body)> {
                     changed = true;
                 }
             }
-            RecordData::Credential(_) | RecordData::Password(_) | RecordData::ProxyPassword(_) => {}
+            RecordData::Credential(_)
+            | RecordData::Password(_)
+            | RecordData::ProxyPassword(_)
+            | RecordData::AiProvider(_) => {}
         }
         if delete {
             out.push((record.key.clone(), Body::Deleted));
@@ -374,15 +384,23 @@ mod tests {
             path: "/".into(),
             sort_order: 0,
         });
+        let hidden = RecordData::LoginRulePassword(crate::Secret::new("x"));
         let records = set([
             deleted(Kind::Host, "h", version(5, 'b')),
             record(Kind::Forward, "f", 1, forward),
             record(Kind::Snippet, "s", 1, snippet),
             record(Kind::Bookmark, "b", 1, bookmark),
+            record(Kind::SecretLoginRule, "h_r1", 1, hidden.clone()),
         ]);
         let (records, count) = repaired(records);
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
         assert!(records.values().all(RawRecord::is_deleted));
+        // Another host's rule stays.
+        let other = set([
+            deleted(Kind::Host, "h", version(5, 'b')),
+            record(Kind::SecretLoginRule, "hh_r1", 1, hidden),
+        ]);
+        assert_eq!(repaired(other).1, 0);
     }
 
     #[test]

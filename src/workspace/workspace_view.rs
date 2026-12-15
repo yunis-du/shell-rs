@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -7,10 +7,13 @@ use std::{
 };
 
 use gpui_kit::component::{
-    ActiveTheme as _, Root, Sizable as _, TitleBar, WindowExt as _,
+    ActiveTheme as _, Sizable as _, TitleBar, WindowExt as _,
     button::ButtonVariant,
     dialog::DialogButtonProps,
-    dock::{DockArea, DockEvent, DockLayout, DockPlacement, PanelId, TabGroup, panel_handle},
+    dock::{
+        DockArea, DockEvent, DockLayout, DockPlacement, InsertTarget, NodeId, PaneRef, PanelId,
+        TabGroup, panel_handle,
+    },
     form::{Field, Form},
     h_flex,
     input::{Input, InputContentType, InputState},
@@ -20,28 +23,32 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::closing::Ask;
 use super::editors::describe_files;
 use super::front::follow_focus;
+use super::legacy::LegacyTab;
 use crate::app::ExplorerDispatch as _;
 use crate::app::{
-    CenterTab, ClearTerminal, CloseActiveTab, CloseEditor, CloseExplorer, CloseLocalTerminal,
-    CloseSettings, CloseTabs, CloseTerminal, CollapseAllGroups, ConnectGroup, ConnectHost,
-    CopyAgentSkill, CopyHostAddress, CopyHostId, CopyTerminal, DeleteGroup, DeleteHost,
-    DisconnectTerminal, DismissTerminalFind, DuplicateHost, DuplicateTerminal, EditHost,
-    ExpandAllGroups, ExplorerAction, ExplorerCommand, ExplorerShortcut, FindInTerminal,
-    FindNextInTerminal, FindPreviousInTerminal, FocusSearch, InstallAgentSkill, InstallCliCommand,
-    MaximizeWindow, MoveHostNode, NewChildGroup, NewGroup, NewHost, NewHostInGroup,
-    NewLocalTerminal, NewTemporaryConnection, OpenExplorer, OpenSettings, PasteTerminal,
-    QuickConnect, ReconnectTerminal, RefreshCliIntegration, RemoveAgentSkill, RemoveCliCommand,
-    RenameExplorer, RenameGroup, RenameTerminal, RestartLocalTerminal, RestoreWindow,
-    SelectAllTerminal, SendBreak, SetFileSizeFormat, ShowOrHideApp, ToggleHiddenFiles,
-    ToggleHostPanel, ToggleTheme, ToolKind, ZoomIn, ZoomOut, ZoomReset, ZoomTerminalIn,
-    ZoomTerminalOut, ZoomTerminalReset,
+    CenterTab, ClearTerminal, CloseActiveTab, CloseEndedTerminal, CloseExplorer,
+    CloseLocalTerminal, CloseSettings, CloseTabs, CloseTerminal, CollapseAllGroups, ConnectGroup,
+    ConnectHost, CopyAgentSkill, CopyHostAddress, CopyHostId, CopyTerminal, DeleteGroup,
+    DeleteHost, DisconnectTerminal, DismissTerminalFind, DuplicateFrontTerminal, DuplicateHost,
+    DuplicateTerminal, EditHost, ExpandAllGroups, ExplorerAction, ExplorerCommand,
+    ExplorerShortcut, FindInTerminal, FindNextInTerminal, FindPreviousInTerminal,
+    InstallAgentSkill, InstallCliCommand, MaximizeWindow, MoveHostNode, NewChildGroup, NewGroup,
+    NewHost, NewHostInGroup, NewLocalTerminal, NewTemporaryConnection, OpenExplorer,
+    OpenFrontTerminalSftp, OpenSettings, OpenSftpFromExplorer, OpenSftpFromTerminal, PasteTerminal,
+    QuickConnect, ReconnectFrontTerminal, ReconnectTerminal, RefreshCliIntegration,
+    RemoveAgentSkill, RemoveCliCommand, RenameExplorer, RenameGroup, RenameTerminal,
+    RestartLocalTerminal, RestoreWindow, RevealHost, ScrollTerminalPageDown, ScrollTerminalPageUp,
+    SelectAllTerminal, SendBreak, SetFileSizeFormat, ShowOrHideApp, ToggleFrontSyncBrowsing,
+    ToggleHiddenFiles, ToggleHostDetails, ToggleHostPanel, ToggleTheme, ToolKind, ZoomIn, ZoomOut,
+    ZoomReset, ZoomTerminalIn, ZoomTerminalOut, ZoomTerminalReset,
 };
 use crate::cli::{CliIntegration, CliServer, IntegrationPaths, SshCliBackend};
 use crate::connection::{
     ConnectionPrompt, ConnectionPromptField, ConnectionPromptKind, ConnectionPromptReply,
-    ConnectionSecret, SharedConnectionTester,
+    ConnectionSecret, RememberedSecrets, SharedConnectionTester,
 };
 use crate::credential::CredentialPanel;
 use crate::editor::{EditorId, EditorPanel};
@@ -57,26 +64,28 @@ use crate::host::{
     open_quick_connect_dialog, open_temporary_connection_dialog,
 };
 use crate::i18n::t;
+use crate::promotion::{PromotionServices, Promotions};
 use crate::settings::{
-    Appearance, DEFAULT_INTERFACE_FONT_SIZE, SettingsPanel, SettingsPanelEvent, SettingsStore,
-    SettingsStoreEvent, WindowSettings,
+    Appearance, DEFAULT_INTERFACE_FONT_SIZE, InterfaceSettings, SettingsPanel, SettingsPanelEvent,
+    SettingsStore, SettingsStoreEvent, WindowSettings,
 };
 use crate::sftp::{
     SftpRoute, SharedLocalDirectoryProvider, SharedSftpTransportProvider, SshSftpTransportProvider,
     SystemLocalDirectoryProvider,
 };
-use crate::shared::{commit_footer, confirm_danger, open_rename_tab_dialog};
+use crate::shared::{TabStrip, commit_footer, confirm_danger, open_rename_tab_dialog};
 use crate::ssh::{
     authentication_fields, authentication_instructions, authentication_title,
     unknown_host_description,
 };
 use crate::sync::{SyncEvent, SyncService};
 use crate::terminal::{
-    DEFAULT_FONT_SIZE, HostTerminalTransports, LocalPtyTransportProvider, LocalTerminalId,
-    LocalTerminalPanel, LocalTerminalPanelEvent, RemoteTerminalId, SavedName, SearchDirection,
-    SharedLocalTerminalTransportProvider, SharedRemoteTerminalTransportProvider,
+    DEFAULT_FONT_SIZE, HostTerminalTransports, LocalLaunch, LocalPtyTransportProvider,
+    LocalTerminalId, LocalTerminalPanel, LocalTerminalPanelEvent, RemoteTerminalId, SavedName,
+    SearchDirection, SharedLocalTerminalTransportProvider, SharedRemoteTerminalTransportProvider,
     SharedSerialTerminalTransportProvider, SharedTelnetTerminalTransportProvider,
-    SharedTerminalTransportFactory, TerminalCopy, TerminalPanel, TerminalPanelEvent, TerminalView,
+    SharedTerminalTransportFactory, TerminalCopy, TerminalInput, TerminalInputEvent, TerminalPanel,
+    TerminalPanelEvent, TerminalView, character_count,
 };
 use crate::update::{UpdateServices, Updater, UpdaterEvent};
 
@@ -85,9 +94,9 @@ use super::{
     compose_pane::ComposePane,
     dock_skin::WorkspaceDockSkin,
     recent_hosts::RecentHosts,
-    sidebar::Sidebar,
+    sidebar::{Sidebar, SidebarMode},
     sidebar_widths::opening_widths,
-    status_bar::WorkspaceStatus,
+    status_bar::{StatusNote, WorkspaceStatus, WorkspaceStatusBar},
     title_bar::render_title_bar,
     tool_sidebar::{ToolSidebar, render_tool_switch},
     tools::set_right_dock_open,
@@ -98,12 +107,9 @@ const DOCK_ID: &str = "shellrs-dock";
 const DOCK_VERSION: usize = 1;
 /// How far the zoom keys move 界面字号 a press, in pixels.
 const INTERFACE_ZOOM_STEP: f32 = 2.;
-/// Paint order of the notification layer. gpui-base draws a dialog, backdrop
-/// and all, deferred at priority `10 + its layer` (the dock skin's start page
-/// at 0); anything lower lands under the backdrop, dimmed, and a click on it
-/// hits the backdrop. Just below popups (`POPUP_PRIORITY`) keeps a
-/// notification above any stack of dialogs without covering an open menu.
-const NOTIFICATION_PRIORITY: usize = gpui_kit::base::POPUP_PRIORITY - 1;
+/// How long a note in the status bar stays when it only tells what just
+/// happened, such as how many characters a paste or a copy took.
+const STATUS_NOTE_DURATION: Duration = Duration::from_secs(3);
 /// Show a notification from code that runs while the window is still being
 /// built: loading what is on disk, starting the services.
 ///
@@ -117,23 +123,33 @@ pub fn notify_once_open(notification: Notification, window: &mut Window, cx: &mu
 }
 
 /// Window options for the main workspace window: where it was last, as much
-/// of it as 设置 › 应用 › 窗口 remembers.
+/// of it as 设置 › 应用 › 窗口 remembers, with macOS's window buttons where
+/// the title bar of 紧凑模式 or not has them from the first frame, and on
+/// Linux the frame 使用系统标题栏 asks for.
 pub fn window_options(
     saved: Option<&WindowState>,
     settings: WindowSettings,
+    interface: InterfaceSettings,
     cx: &mut App,
 ) -> WindowOptions {
     let (window_bounds, display_id) = window_placement(saved, settings, cx);
+    let mut options = TitleBar::window_options();
+    if let Some(titlebar) = &mut options.titlebar {
+        titlebar.traffic_light_position = Some(super::title_bar::traffic_light_position(
+            interface.compact_mode,
+        ));
+    }
     WindowOptions {
         window_bounds: Some(window_bounds),
         display_id,
+        window_decorations: crate::app::SystemTitleBar(interface.system_title_bar).decorations(),
         // Window geometry is a platform boundary; `px` is the API's unit.
         window_min_size: Some(gpui_kit::Size {
             width: px(960.),
             height: px(600.),
         }),
         app_id: Some(crate::app::DESKTOP_APP_ID.into()),
-        ..TitleBar::window_options()
+        ..options
     }
 }
 
@@ -145,6 +161,8 @@ pub(super) enum PromptOwner {
     Terminal(RemoteTerminalId),
     Sftp(ExplorerId, u64),
     Forward(ForwardId, u64),
+    /// A card of 状态, by its host.
+    Status(HostId, u64),
 }
 
 /// The main window content: title bar above the dock, status bar below.
@@ -164,6 +182,8 @@ pub struct Workspace {
     pub(super) sidebar: Entity<Sidebar>,
     /// The right dock's panel: the tools for the host of the tab in front.
     pub(super) tools: Entity<ToolSidebar>,
+    /// AI 助手's thread, client and conversations.
+    pub(super) assistant: Entity<crate::assistant::AssistantService>,
     pub(super) host_panel: Entity<HostPanel>,
     /// The port forwards that are running, each on a connection of its own.
     pub(super) forwards: Entity<ForwardManager>,
@@ -176,6 +196,9 @@ pub struct Workspace {
     pub(super) explorers: HashMap<ExplorerId, Entity<ExplorerPanel>>,
     /// Each remote terminal's 文件, once shown: on the terminal's own
     /// connection, and gone with the terminal.
+    /// Each local terminal's 文件, once shown: this computer's folders,
+    /// gone with the terminal.
+    pub(super) local_file_sidebars: HashMap<LocalTerminalId, ExplorerId>,
     pub(super) file_sidebars: HashMap<RemoteTerminalId, ExplorerId>,
     /// 目录跟随: what each terminal's current connection was found to be.
     pub(super) directory_follow: HashMap<RemoteTerminalId, super::follow::FollowState>,
@@ -188,10 +211,12 @@ pub struct Workspace {
     pub(super) front_saved_terminal: Option<LocalTerminalId>,
     /// The settings tab, while it is open. There is only ever one.
     settings_tab: Option<Entity<SettingsPanel>>,
+    /// 状态, while it is open. There is only ever one.
+    pub(super) status_tab: Option<Entity<crate::status::StatusPanel>>,
+    /// 状态's connections, which outlive its tab a while.
+    pub(super) status_monitors: Entity<crate::status::StatusMonitors>,
     /// What the settings tab edits; the workspace applies it to the window.
     settings: Entity<SettingsStore>,
-    /// A quit confirmation or its final sync is already in progress.
-    pub(super) quit_pending: bool,
     /// Where the `shellrs` command and the agent skills go, and whether
     /// they are there. No paths in UI tests, so nothing reaches the home
     /// directory unless a test hands it a temporary one.
@@ -204,9 +229,13 @@ pub struct Workspace {
     /// in UI tests, so it never reaches the network unless a test hands it
     /// fakes.
     pub(super) updater: Entity<Updater>,
+    /// 开始页的推广, read while the start page shows.
+    pub(super) promotions: Entity<Promotions>,
     /// 同步. Without services in UI tests, so it never reaches a folder
     /// unless a test hands it a store.
     pub(super) sync: Entity<SyncService>,
+    /// 应用 › 网络. Without a keychain and a network in UI tests.
+    pub(super) network: super::network::NetworkServices,
     local_terminal_provider: SharedLocalTerminalTransportProvider,
     host_terminals: HostTerminalTransports,
     sftp_provider: SharedSftpTransportProvider,
@@ -244,16 +273,24 @@ pub struct Workspace {
     pub(super) notice_times: HashMap<String, std::time::Instant>,
     /// The pending write of the window's size and place, see
     /// `window_state.rs`.
-    pub(super) window_state_save: Option<Task<()>>,
     /// The sidebars' widths as the settings last had them from this
     /// workspace, and the pending write of new ones; see
     /// `sidebar_widths.rs`.
     pub(super) sidebar_widths: crate::settings::SidebarWidths,
     pub(super) sidebar_widths_save: Option<Task<()>>,
+    /// The right sidebar is sized for AI 助手, which is wider.
+    pub(super) assistant_width: bool,
     /// Where 导入 reads `~/.ssh/config` and `known_hosts`. Production only:
     /// UI tests hand in a temporary one, so nothing reads the home
     /// directory.
     pub(super) ssh_dir: Option<PathBuf>,
+    /// The folder the last recording went into, this run: the next one
+    /// is offered there.
+    pub(super) recording_folder: Option<PathBuf>,
+    /// The status bar's note of what an action just did, and the timer that
+    /// takes it away: see [`Self::show_status_note`].
+    status_note: Option<StatusNote>,
+    status_note_task: Option<Task<()>>,
     pub(super) _subscriptions: Vec<Subscription>,
 }
 
@@ -292,6 +329,9 @@ impl Workspace {
             crate::app::data_dir().join("download-resume"),
         ));
         let forward = Arc::new(SshForwardTransportProvider::new(connector.clone()));
+        let status = Arc::new(crate::status::SshStatusTransportProvider::new(
+            connector.clone(),
+        ));
         let mut this = Self::new_with_services(
             store,
             settings,
@@ -309,6 +349,7 @@ impl Workspace {
             cx,
         );
         this.ssh_dir = dirs::home_dir().map(|home| home.join(".ssh"));
+        this.set_status_provider(status, cx);
         this.cli_integration.update(cx, |integration, cx| {
             integration.set_paths(IntegrationPaths::system(), cx);
             integration.update_outdated(cx);
@@ -335,19 +376,68 @@ impl Workspace {
             ),
         }
         this.sync_cli_server(cx);
-        this.remember_window(crate::app::window_state_path(), window, cx);
+        this.keep_window_place_on_quit(window, cx);
         this.compose.update(cx, |pane, _| {
             pane.keep_history(crate::app::compose_history_path())
         });
+        let network =
+            super::network::NetworkServices::system(this.settings.read(cx).settings().network);
+        let proxy = network.proxy.clone();
+        this.set_network_services(network);
         let bundle = cx.app_path().ok();
         this.updater.update(cx, |updater, cx| {
-            updater.set_services(UpdateServices::system(bundle), cx);
+            updater.set_services(UpdateServices::system(bundle, proxy.clone()), cx);
             updater.start(cx);
         });
         this.sync.update(cx, |sync, cx| {
-            sync.set_services(crate::sync::system_services(), cx)
+            sync.set_services(crate::sync::system_services(proxy.clone()), cx)
         });
+        this.set_promotion_services(PromotionServices::system(proxy.clone()), cx);
+        this.set_assistant_services(
+            crate::assistant::AssistantServices::system(&crate::app::data_dir(), proxy.clone()),
+            cx,
+        );
         this
+    }
+
+    /// Show `note` on the left of the status bar, in place of the one there:
+    /// for `lasting`, or with `None` until the next note or
+    /// [`Self::clear_status_note`]. One note for the window, whichever tab
+    /// is in front.
+    pub(super) fn show_status_note(
+        &mut self,
+        note: StatusNote,
+        lasting: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_note = Some(note);
+        self.status_note_task = lasting.map(|lasting| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(lasting).await;
+                let _ = this.update(cx, |this, cx| this.clear_status_note(cx));
+            })
+        });
+        cx.notify();
+    }
+
+    /// Take the status bar's note away, before its time if it has one.
+    pub(super) fn clear_status_note(&mut self, cx: &mut Context<Self>) {
+        self.status_note = None;
+        self.status_note_task = None;
+        cx.notify();
+    }
+
+    /// A paste into a terminal tells in the status bar how many characters
+    /// went in: a password pasted into a prompt that doesn't echo, such as
+    /// `sudo`'s, has no other sign of it (PR #214).
+    fn note_paste(&mut self, input: &TerminalInputEvent, cx: &mut Context<Self>) {
+        if let TerminalInput::Paste(text) = input.input() {
+            self.show_status_note(
+                StatusNote::Pasted(character_count(text)),
+                Some(STATUS_NOTE_DURATION),
+                cx,
+            );
+        }
     }
 
     /// Tell the CLI server what it may use: whether 启用外部 CLI is on, and
@@ -386,13 +476,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        TabStrip::init(cx);
         let focus_handle = cx.focus_handle();
         let host_terminals = HostTerminalTransports {
             ssh: remote_terminal_provider,
             telnet: telnet_terminal_provider,
             serial: serial_terminal_provider,
         };
-        let recent = cx.new(|cx| RecentHosts::new(store.clone(), focus_handle.clone(), cx));
+        let promotions = cx.new(|_| Promotions::new());
+        let recent = cx.new(|cx| {
+            RecentHosts::new(store.clone(), promotions.clone(), focus_handle.clone(), cx)
+        });
         let compose =
             cx.new(|cx| ComposePane::new(store.clone(), focus_handle.clone(), window, cx));
         let (dock_area, skin) = WorkspaceDockSkin::dock_area(
@@ -405,6 +499,9 @@ impl Workspace {
         );
         let host_panel = cx.new(|cx| HostPanel::new(store.clone(), window, cx));
         let forwards = cx.new(|cx| ForwardManager::new(store.clone(), forward_provider, cx));
+        // Reads nothing until a provider is set: production sets one.
+        let status_monitors =
+            cx.new(|cx| crate::status::StatusMonitors::new(store.clone(), None, cx));
         let update_settings = settings.read(cx).settings().update.clone();
         let updater = cx.new(|cx| {
             let mut updater = Updater::new();
@@ -412,6 +509,8 @@ impl Workspace {
             updater.set_channel(update_settings.channel, cx);
             updater
         });
+        let network =
+            super::network::NetworkServices::offline(settings.read(cx).settings().network);
         let sync_location = settings.read(cx).settings().sync.location.clone();
         let sync = cx.new(|cx| {
             let mut sync = SyncService::new(store.clone(), cx);
@@ -437,7 +536,26 @@ impl Workspace {
                 focus_handle.clone(),
             )
         });
-        let tools = cx.new(|cx| ToolSidebar::new(store.clone(), focus_handle.clone(), window, cx));
+        let assistant = cx.new(|_| crate::assistant::AssistantService::new());
+        let assistant_panel = cx.new(|cx| {
+            crate::assistant::AssistantPanel::new(
+                store.clone(),
+                settings.clone(),
+                assistant.clone(),
+                focus_handle.clone(),
+                window,
+                cx,
+            )
+        });
+        let tools = cx.new(|cx| {
+            ToolSidebar::new(
+                store.clone(),
+                assistant_panel.clone(),
+                focus_handle.clone(),
+                window,
+                cx,
+            )
+        });
         // Start with focus in the host panel so window-level actions have a
         // dispatch path. The workspace's own handle is never focused: the
         // dialog layer is its child, and a focused ancestor would keep the
@@ -447,7 +565,6 @@ impl Workspace {
         // Before the first frame, so a dark theme never starts out light.
         crate::settings::apply(settings.read(cx).settings(), window, cx);
 
-        let mut sidebar_width = dock_area.read(cx).dock_size(DockPlacement::Left);
         let mut subscriptions = vec![
             // What the saved terminals show, for the next launch to draw: the
             // workspace goes with its window, as ShellRS quits (and on
@@ -467,15 +584,13 @@ impl Workspace {
                 // switches that reopen the sidebar, for the next launch.
                 let collapsed = !area.read(cx).is_dock_open(DockPlacement::Left);
                 if this.settings.read(cx).settings().sidebar_collapsed != collapsed {
+                    // The title bar marks the list showing, none while the
+                    // sidebar is hidden, however it was hidden (a drag
+                    // too).
+                    cx.notify();
                     this.settings.update(cx, |store, cx| {
                         store.update(|settings| settings.sidebar_collapsed = collapsed, cx);
                     });
-                }
-                // The title-bar toggle follows the left dock's current width.
-                let width = area.read(cx).dock_size(DockPlacement::Left);
-                if sidebar_width != width {
-                    sidebar_width = width;
-                    cx.notify();
                 }
             }),
             cx.observe_in(&store, window, |this, _, window, cx| {
@@ -503,12 +618,20 @@ impl Workspace {
                     this.on_forward_event(event, window, cx)
                 },
             ),
+            cx.subscribe_in(
+                &status_monitors,
+                window,
+                |this, _, event: &crate::status::StatusMonitorsEvent, window, cx| {
+                    this.on_status_monitors_event(event, window, cx)
+                },
+            ),
             cx.observe_in(&settings, window, |this, settings, window, cx| {
                 crate::settings::apply(settings.read(cx).settings(), window, cx);
                 if !settings.read(cx).settings().local_terminal.keep_output {
                     this.store.read(cx).forget_kept_outputs();
                 }
                 this.sync_cli_server(cx);
+                this.sync_network(cx);
                 this.sync_updater(cx);
                 this.follow_sync_settings(cx);
                 if !settings
@@ -522,6 +645,11 @@ impl Workspace {
                 }
                 this.sync_tool_sidebar(window, cx);
                 this.follow_sidebar_widths(window, cx);
+                // macOS's window buttons follow 紧凑模式's title bar at once.
+                #[cfg(target_os = "macos")]
+                window.set_traffic_light_position(super::title_bar::traffic_light_position(
+                    settings.read(cx).settings().interface.compact_mode,
+                ));
             }),
             cx.subscribe_in(
                 &updater,
@@ -650,12 +778,25 @@ impl Workspace {
             local_terminals.insert(id, panel);
             saved_terminals.insert(id, saved.id);
         }
+        // 状态 when the last launch left it open, behind the tabs then in
+        // front.
+        let status_tab = launch_settings.status.open.then(|| {
+            let (store, settings, monitors) =
+                (store.clone(), settings.clone(), status_monitors.clone());
+            cx.new(|cx| crate::status::StatusPanel::new(store, settings, monitors, cx))
+        });
+        if let Some(panel) = &status_tab {
+            center = center.panel_view(panel_handle(panel.clone()), cx);
+        }
         let front_saved_terminal = restore_front.map(|index| LocalTerminalId(index as u64 + 1));
         if let Some(index) = restore_front {
             center = center.active_index(terminals.len() + index);
         }
-        let center_empty = terminals.is_empty() && local_terminals.is_empty();
-        let (left_width, right_width) = opening_widths(launch_settings.sidebar_widths);
+        let center_empty =
+            terminals.is_empty() && local_terminals.is_empty() && status_tab.is_none();
+        // No tool is shown yet: the right sidebar is sized for AI 助手 as
+        // it comes to show it.
+        let (left_width, right_width) = opening_widths(launch_settings.sidebar_widths, false);
 
         dock_area.update(cx, |area, cx| {
             // With nothing to show, the center keeps the empty layout the
@@ -712,25 +853,31 @@ impl Workspace {
             skin,
             sidebar,
             tools,
+            assistant,
             host_panel,
             forwards,
             recent,
             terminals,
             explorers: HashMap::new(),
             file_sidebars: HashMap::new(),
+            local_file_sidebars: HashMap::new(),
             directory_follow: HashMap::new(),
             local_terminals,
             split_tabs: HashMap::new(),
             saved_terminals,
             front_saved_terminal,
             settings_tab: None,
+            status_tab: None,
+            status_monitors,
             settings,
-            quit_pending: false,
             cli_integration: cx.new(|_| CliIntegration::new(None)),
             cli_server: None,
             locked_links: Vec::new(),
             updater,
+            promotions,
             sync,
+
+            network,
             local_terminal_provider,
             host_terminals,
             sftp_provider,
@@ -752,12 +899,18 @@ impl Workspace {
             editors: HashMap::new(),
             next_editor_id: 1,
             notice_times: HashMap::new(),
-            window_state_save: None,
             sidebar_widths: launch_settings.sidebar_widths,
             sidebar_widths_save: None,
+            assistant_width: false,
             ssh_dir: None,
+            recording_folder: None,
+            status_note: None,
+            status_note_task: None,
             _subscriptions: subscriptions,
         };
+        if let Some(panel) = status_tab {
+            this.follow_status_panel(panel, window, cx);
+        }
         this.open_startup_terminal(window, cx);
         if launch_settings.sidebar_collapsed {
             // The hidden host panel cannot provide a keyboard dispatch path.
@@ -854,6 +1007,58 @@ impl Workspace {
     /// A remote terminal's 文件, once it has been shown.
     pub fn file_sidebar(&self, terminal: RemoteTerminalId) -> Option<&Entity<ExplorerPanel>> {
         self.explorers.get(self.file_sidebars.get(&terminal)?)
+    }
+
+    /// A local terminal's 文件, once it has been shown.
+    pub fn local_file_sidebar(&self, terminal: LocalTerminalId) -> Option<&Entity<ExplorerPanel>> {
+        self.explorers.get(self.local_file_sidebars.get(&terminal)?)
+    }
+
+    /// The local terminal whose 文件 an explorer is, if it is one.
+    pub(super) fn local_files_terminal(&self, explorer: ExplorerId) -> Option<LocalTerminalId> {
+        self.local_file_sidebars
+            .iter()
+            .find(|(_, id)| **id == explorer)
+            .map(|(terminal, _)| *terminal)
+    }
+
+    /// A local terminal's 文件, made the first time it is shown: the local
+    /// pane of an SFTP tab, alone, in the terminal's folder, following it.
+    pub(super) fn ensure_local_file_sidebar(
+        &mut self,
+        terminal: LocalTerminalId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ExplorerPanel>> {
+        if let Some(panel) = self.local_file_sidebar(terminal) {
+            return Some(panel.clone());
+        }
+        let folder = self
+            .local_terminals
+            .get(&terminal)?
+            .read(cx)
+            .directory()
+            .map(std::path::Path::to_owned);
+        let id = ExplorerId(self.next_explorer_id);
+        self.next_explorer_id += 1;
+        let panel = cx.new(|cx| {
+            ExplorerPanel::new_local_files(
+                id,
+                self.store.clone(),
+                self.local_directory_provider.clone(),
+                folder,
+                self.focus_handle.clone(),
+                window,
+                cx,
+            )
+        });
+        let subscription = subscribe_explorer(&panel, window, cx);
+        self._subscriptions.push(subscription);
+        self.explorers.insert(id, panel.clone());
+        self.local_file_sidebars.insert(terminal, id);
+        // Following a local shell needs nothing set up: on from the start.
+        panel.update(cx, |panel, cx| panel.set_follow(true, cx));
+        Some(panel)
     }
 
     /// The terminal whose 文件 an explorer is, if it is one.
@@ -979,6 +1184,10 @@ impl Workspace {
                 .editors
                 .get(&id)
                 .map(|panel| panel.read(cx).focus_handle(cx)),
+            CenterTab::Status => self
+                .status_tab
+                .as_ref()
+                .map(|panel| panel.read(cx).focus_handle(cx)),
         }
     }
 
@@ -992,6 +1201,8 @@ impl Workspace {
         if empty && !was_empty {
             self.recent
                 .update(cx, |recent, cx| recent.clear_selection(cx));
+            self.promotions
+                .update(cx, |promotions, cx| promotions.page_shown(cx));
             let page = self.recent.read(cx).focus_handle(cx);
             crate::app::focus_content(&page, window, cx);
         }
@@ -1002,6 +1213,20 @@ impl Workspace {
         // Tabs reordered, moved, opened or closed: what the next launch
         // opens again.
         self.sync_saved_terminals(cx);
+        self.forget_closed_tabs(cx);
+    }
+
+    /// Drop what the tab bars measured of tabs closed since.
+    fn forget_closed_tabs(&self, cx: &App) {
+        let mut open = HashSet::new();
+        if let Some(tree) = self.dock_area.read(cx).layout(DockPlacement::Center) {
+            tree.root().walk(&mut |node| {
+                if let PaneRef::Tabs { panels, .. } = node.kind() {
+                    open.extend(panels.iter().copied());
+                }
+            });
+        }
+        TabStrip::retain(&open, cx);
     }
 
     pub(super) fn enqueue_prompt(
@@ -1054,6 +1279,7 @@ impl Workspace {
         self.active_prompt = Some((terminal_id, host_id, request_id));
         let origin = match terminal_id {
             PromptOwner::Forward(id, _) => self.forward_prompt_origin(id, cx),
+            PromptOwner::Status(host, _) => self.status_prompt_origin(host, cx),
             PromptOwner::Terminal(_) | PromptOwner::Sftp(..) => None,
         };
         // What a question says first when it needs saying who is asking.
@@ -1242,7 +1468,9 @@ impl Workspace {
                     self.forwards
                         .update(cx, |forwards, cx| forwards.stop(id, cx));
                 }
-                PromptOwner::Sftp(..) => {}
+                // Declining is told to the card's connection with the
+                // answer, which ends it as declined.
+                PromptOwner::Sftp(..) | PromptOwner::Status(..) => {}
             }
         }
     }
@@ -1257,6 +1485,9 @@ impl Workspace {
             PromptOwner::Forward(id, generation) => {
                 self.forwards.read(cx).generation(id) == Some(generation)
             }
+            PromptOwner::Status(host, generation) => {
+                self.status_prompt_is_live(host, generation, cx)
+            }
         }
     }
 
@@ -1265,7 +1496,7 @@ impl Workspace {
         owner: PromptOwner,
         request_id: u64,
         reply: ConnectionPromptReply,
-        cx: &App,
+        cx: &mut App,
     ) {
         match owner {
             PromptOwner::Terminal(id) => {
@@ -1284,6 +1515,9 @@ impl Workspace {
                 self.forwards
                     .read(cx)
                     .reply_to_prompt(id, generation, request_id, reply);
+            }
+            PromptOwner::Status(host, generation) => {
+                self.reply_to_status_prompt(host, generation, request_id, reply, cx)
             }
         }
     }
@@ -1305,7 +1539,7 @@ impl Workspace {
             }
         }
     }
-    fn cancel_prompts_for_terminal(
+    pub(super) fn cancel_prompts_for_terminal(
         &mut self,
         terminal_id: RemoteTerminalId,
         window: &mut Window,
@@ -1360,7 +1594,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_remote_terminal(host_id, None, window, cx);
+        self.open_remote_terminal(host_id, None, None, window, cx);
     }
 
     fn on_duplicate_terminal(
@@ -1372,20 +1606,70 @@ impl Workspace {
         let Some(source) = self.terminals.get(&action.0) else {
             return;
         };
+        let source_panel = PanelId::from(source.entity_id());
+        let group = self
+            .dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .and_then(|tree| tree.find_panel_node(source_panel));
         let source = source.read(cx);
         let (host_id, copy) = (source.host_id(), source.copy_for_new_tab(cx));
-        self.open_remote_terminal(host_id, Some(copy), window, cx);
+        self.open_remote_terminal(host_id, Some(copy), group, window, cx);
     }
 
     pub(super) fn open_remote_terminal(
         &mut self,
         host_id: HostId,
         copy: Option<TerminalCopy>,
+        in_group: Option<NodeId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<RemoteTerminalId> {
         let id = self.new_remote_pane(host_id, copy, window, cx)?;
-        self.dock_terminal(CenterTab::Terminal(id), window, cx);
+        let panel = self.terminals[&id].clone();
+        let panel_id = PanelId::from(panel.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            // `add_panel_view` merges into the first tab group and activates
+            // the new tab there; remember what that group was showing when
+            // the new tab is bound for another split pane.
+            let first_active = in_group.and_then(|target| {
+                let tree = area.layout(DockPlacement::Center)?;
+                let mut first = None;
+                tree.root().walk(&mut |node| {
+                    if first.is_none()
+                        && let PaneRef::Tabs { panels, active_ix } = node.kind()
+                    {
+                        first = Some((
+                            node.id(),
+                            panels.get(active_ix).or_else(|| panels.last()).copied(),
+                        ));
+                    }
+                });
+                let (first_node, active) = first?;
+                (first_node != target).then_some(active).flatten()
+            });
+            area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
+            if let Some(node) = in_group
+                && area
+                    .layout(DockPlacement::Center)
+                    .and_then(|tree| tree.find_panel_node(panel_id))
+                    != Some(node)
+            {
+                area.move_panel(
+                    panel_id,
+                    InsertTarget::Tabs {
+                        node,
+                        ix: None,
+                        activate: true,
+                    },
+                    window,
+                    cx,
+                );
+                if let Some(active) = first_active {
+                    area.select_panel(active, window, cx);
+                }
+            }
+        });
         Some(id)
     }
 
@@ -1426,12 +1710,46 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_explorer(action.0, window, cx);
+        self.open_explorer(action.0, RememberedSecrets::default(), window, cx);
     }
 
+    /// 打开 SFTP from a terminal tab: what the user typed for the terminal
+    /// is not asked again, as Xshell's Xftp does not (issue #156).
+    fn on_open_sftp_from_terminal(
+        &mut self,
+        action: &OpenSftpFromTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(terminal) = self.terminals.get(&action.0) else {
+            return;
+        };
+        let terminal = terminal.read(cx);
+        let (host_id, remembered) = (terminal.host_id(), terminal.remembered().copy());
+        self.open_explorer(host_id, remembered, window, cx);
+    }
+
+    /// 打开 SFTP from an SFTP tab, as from a terminal tab.
+    fn on_open_sftp_from_explorer(
+        &mut self,
+        action: &OpenSftpFromExplorer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(explorer) = self.explorers.get(&action.0) else {
+            return;
+        };
+        let explorer = explorer.read(cx);
+        let (host_id, remembered) = (explorer.host_id(), explorer.remembered().copy());
+        self.open_explorer(host_id, remembered, window, cx);
+    }
+
+    /// Open a new SFTP tab for `host_id`, logging in with `remembered`
+    /// read first: what the tab it was opened from was typed.
     pub(super) fn open_explorer(
         &mut self,
         host_id: HostId,
+        remembered: RememberedSecrets,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1449,8 +1767,8 @@ impl Workspace {
         // terminals: two directories of one host side by side.
         let id = ExplorerId(self.next_explorer_id);
         self.next_explorer_id += 1;
-        let (panel, subscription) =
-            new_explorer_panel(self, id, host, login, SftpRoute::Login, window, cx);
+        let route = SftpRoute::Login(remembered);
+        let (panel, subscription) = new_explorer_panel(self, id, host, login, route, window, cx);
         self._subscriptions.push(subscription);
         let focus = panel.read(cx).focus_handle(cx);
         self._subscriptions
@@ -1491,16 +1809,44 @@ impl Workspace {
         self.dock_terminal(CenterTab::LocalTerminal(id), window, cx);
         id
     }
-
     pub(super) fn new_local_pane(
         &mut self,
         saved: Option<&SavedTerminal>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> LocalTerminalId {
+        let factory = self.local_terminal_factory(saved, true, cx);
+        self.add_local_terminal(factory, saved, window, cx)
+    }
+
+    /// Open a local terminal tab that starts in `folder`, as ⌘T's starts
+    /// in the home folder.
+    pub(super) fn open_local_terminal_in(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> LocalTerminalId {
+        let settings = self.settings.read(cx).settings();
+        let launch = LocalLaunch {
+            directory: Some(folder),
+            ..super::projects::local_launch(&settings, None, None)
+        };
+        let factory = self.local_terminal_provider.factory_for(&launch);
+        let id = self.add_local_terminal(factory, None, window, cx);
+        self.dock_terminal(CenterTab::LocalTerminal(id), window, cx);
+        id
+    }
+
+    fn add_local_terminal(
+        &mut self,
+        factory: SharedTerminalTransportFactory,
+        saved: Option<&SavedTerminal>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> LocalTerminalId {
         let id = LocalTerminalId(self.next_local_terminal_id);
         self.next_local_terminal_id += 1;
-        let factory = self.local_terminal_factory(saved, true, cx);
         let name = saved.map(super::projects::saved_name);
         let (panel, subscription) = new_local_terminal_panel(id, factory, name, window, cx);
         self._subscriptions.push(subscription);
@@ -1520,7 +1866,12 @@ impl Workspace {
 
     /// Open the settings tab, or bring the open one forward: settings are
     /// one place, not one tab per visit.
-    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_open_settings(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(panel) = self.settings_tab.clone() {
             let group = panel.read(cx).tab_group();
             self.activate_tab(group, panel.entity_id(), window, cx);
@@ -1535,7 +1886,9 @@ impl Workspace {
         integration.update(cx, |integration, cx| integration.refresh(cx));
         let updater = self.updater.clone();
         let sync = self.sync.clone();
-        let panel = cx.new(|cx| SettingsPanel::new(store, integration, updater, sync, window, cx));
+        let hosts = self.store.clone();
+        let panel =
+            cx.new(|cx| SettingsPanel::new(store, hosts, integration, updater, sync, window, cx));
         let subscription = cx.subscribe_in(
             &panel,
             window,
@@ -1674,7 +2027,7 @@ impl Workspace {
         .detach();
     }
 
-    fn on_close_settings(
+    pub(super) fn on_close_settings(
         &mut self,
         _: &CloseSettings,
         window: &mut Window,
@@ -1735,24 +2088,38 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_terminal(action.0, true, window, cx);
+        self.close_terminal(action.0, Ask::Everything, window, cx);
+    }
+
+    /// Space in a terminal whose connection ended, as the terminal offers:
+    /// nothing is left to end, so 关闭标签前确认 does not ask.
+    fn on_close_ended_terminal(
+        &mut self,
+        action: &CloseEndedTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_terminal(action.0, Ask::Losses, window, cx);
     }
 
     /// Close a remote terminal tab, asking first while its 文件 transfers or
-    /// has files open with changes not saved yet, unless that was asked.
+    /// has files open with changes not saved yet, and otherwise for being a
+    /// terminal, as far as `ask` goes.
     pub(super) fn close_terminal(
         &mut self,
         id: RemoteTerminalId,
-        ask_about_unsaved: bool,
+        ask: Ask,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(&sidebar) = self.file_sidebars.get(&id)
-            && self.ask_before_closing(sidebar, ask_about_unsaved, true, window, cx)
+            && self.ask_before_closing(sidebar, ask, true, window, cx)
         {
             return;
         }
-        self.remove_terminal(id, window, cx);
+        if !self.confirm_closing(CenterTab::Terminal(id), ask, window, cx) {
+            self.remove_terminal(id, window, cx);
+        }
     }
 
     fn remove_terminal(
@@ -1775,20 +2142,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_explorer(action.0, true, window, cx);
+        self.close_explorer(action.0, Ask::Everything, window, cx);
     }
 
-    /// Close an SFTP tab, asking first while it transfers, and while files
-    /// it opened have changes not saved yet unless that was asked already.
+    /// Close an SFTP tab, asking first while it transfers or files it opened
+    /// have changes not saved yet, and otherwise for being an SFTP tab, as
+    /// far as `ask` goes.
     pub(super) fn close_explorer(
         &mut self,
         id: ExplorerId,
-        ask_about_unsaved: bool,
+        ask: Ask,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.explorers.contains_key(&id)
-            && !self.ask_before_closing(id, ask_about_unsaved, false, window, cx)
+            && !self.ask_before_closing(id, ask, false, window, cx)
+            && !self.confirm_closing(CenterTab::Explorer(id), ask, window, cx)
         {
             self.remove_explorer(id, window, cx);
         }
@@ -1801,7 +2170,7 @@ impl Workspace {
     fn ask_before_closing(
         &mut self,
         id: ExplorerId,
-        ask_about_unsaved: bool,
+        ask: Ask,
         terminal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1811,9 +2180,13 @@ impl Workspace {
         };
         let generation = panel.read(cx).generation();
         // Its remote files close with it: changes not saved yet would be
-        // lost, so the question names them.
-        let unsaved = if ask_about_unsaved {
-            self.unsaved_files(&self.editors_of(id, cx), cx)
+        // lost, so the question names them, and those a program here saved
+        // that are not on the server yet.
+        let unsaved = if ask != Ask::Transfers {
+            let mut names = self.unsaved_files(&self.editors_of(id, cx), cx);
+            names.extend(self.unsent_copies(&[id], cx));
+            names.sort();
+            names
         } else {
             Vec::new()
         };
@@ -1904,15 +2277,45 @@ impl Workspace {
         }
         // A file open in an editor already shows that editor: no second read,
         // no second tab.
-        if let ExplorerCommand::Edit { remote, path } = action.command()
+        if let ExplorerCommand::Edit { remote, path } | ExplorerCommand::OpenFile { remote, path } =
+            action.command()
             && let Some(location) = panel.read(cx).edit_target(*remote, path.as_deref(), cx)
             && let Some(editor) = self.editor_for_location(action.explorer(), &location, cx)
         {
             self.show_editor(&editor, window, cx);
             return;
         }
+        match action.command() {
+            // Saved like any setting, for every tab and the next launch.
+            ExplorerCommand::RememberDownloadFolder { path } => {
+                self.settings.update(cx, |settings, cx| {
+                    settings.update(
+                        |settings| settings.local_folders.download = Some(path.clone()),
+                        cx,
+                    )
+                })
+            }
+            // Saved like any setting, for the next queue and the next launch.
+            ExplorerCommand::RememberQueueHeight { height } => {
+                let sidebar = panel.read(cx).is_sidebar();
+                let height = *height as f32;
+                self.settings.update(cx, |settings, cx| {
+                    settings.update(
+                        |settings| {
+                            settings.queue_heights = settings.queue_heights.with(sidebar, height)
+                        },
+                        cx,
+                    )
+                })
+            }
+            _ => {}
+        }
         if matches!(action.command(), ExplorerCommand::CloseConfirmed) {
             self.remove_explorer(action.explorer(), window, cx);
+        } else if let ExplorerCommand::OpenInTerminal { remote, path } = action.command() {
+            self.open_in_terminal(action.explorer(), *remote, path, window, cx);
+        } else if let ExplorerCommand::InsertPaths { paths, .. } = action.command() {
+            self.insert_paths(action.explorer(), paths, window, cx);
         } else {
             panel.update(cx, |panel, cx| panel.execute(action.command(), window, cx));
         }
@@ -1935,16 +2338,26 @@ impl Workspace {
         }
     }
 
-    pub(super) fn on_close_local_terminal(
+    fn on_close_local_terminal(
         &mut self,
         action: &CloseLocalTerminal,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.remove_split_pane(CenterTab::LocalTerminal(action.0), window, cx) {
-            return;
-        }
-        if let Some(panel) = self.local_terminals.get(&action.0).cloned() {
+        self.close_local_terminal(action.0, Ask::Everything, window, cx);
+    }
+
+    pub(super) fn close_local_terminal(
+        &mut self,
+        id: LocalTerminalId,
+        ask: Ask,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.local_terminals.get(&id).cloned()
+            && !self.confirm_closing(CenterTab::LocalTerminal(id), ask, window, cx)
+            && !self.remove_split_pane(CenterTab::LocalTerminal(id), window, cx)
+        {
             self.remove_center_panel(panel, window, cx);
         }
     }
@@ -1956,26 +2369,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self.active_tab {
-            self.close_center_tab(tab, window, cx);
-        }
-    }
-
-    /// Close one center tab through its own close path, so an explorer that
-    /// is uploading still asks first.
-    pub(super) fn close_center_tab(
-        &mut self,
-        tab: CenterTab,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match tab {
-            CenterTab::Terminal(id) => self.on_close_terminal(&CloseTerminal(id), window, cx),
-            CenterTab::Explorer(id) => self.on_close_explorer(&CloseExplorer(id), window, cx),
-            CenterTab::LocalTerminal(id) => {
-                self.on_close_local_terminal(&CloseLocalTerminal(id), window, cx)
-            }
-            CenterTab::Settings => self.on_close_settings(&CloseSettings, window, cx),
-            CenterTab::Editor(id) => self.on_close_editor(&CloseEditor(id), window, cx),
+            self.close_center_tab(tab, Ask::Everything, window, cx);
         }
     }
 
@@ -2004,6 +2398,10 @@ impl Workspace {
             }
             CenterTab::Editor(id) => {
                 let panel = self.editors.get(&id)?;
+                (panel.read(cx).tab_group(), panel.entity_id())
+            }
+            CenterTab::Status => {
+                let panel = self.status_tab.as_ref()?;
                 (panel.read(cx).tab_group(), panel.entity_id())
             }
         };
@@ -2041,13 +2439,19 @@ impl Workspace {
                     .find(|(_, entity)| is(entity.entity_id()))
                     .map(|(id, _)| CenterTab::Editor(*id))
             })
+            .or_else(|| {
+                self.status_tab
+                    .as_ref()
+                    .filter(|panel| is(panel.entity_id()))
+                    .map(|_| CenterTab::Status)
+            })
     }
 
     fn on_close_tabs(&mut self, action: &CloseTabs, window: &mut Window, cx: &mut Context<Self>) {
         if action.scope == crate::app::CloseScope::This
             && !self.split_tabs.contains_key(&action.tab)
         {
-            self.close_center_tab(action.tab, window, cx);
+            self.close_center_tab(action.tab, Ask::Everything, window, cx);
             return;
         }
         let Some((group, anchor)) = self.center_tab_location(action.tab, cx) else {
@@ -2172,13 +2576,16 @@ impl Workspace {
     }
 
     /// The terminal of the center tab shown most recently, remote or local.
-    fn active_terminal(&self, cx: &App) -> Option<Entity<TerminalView>> {
+    pub(super) fn active_terminal(&self, cx: &App) -> Option<Entity<TerminalView>> {
         match self.active_tab? {
             CenterTab::Terminal(id) => Some(self.terminals.get(&id)?.read(cx).terminal().clone()),
             CenterTab::LocalTerminal(id) => {
                 Some(self.local_terminals.get(&id)?.read(cx).terminal().clone())
             }
-            CenterTab::Explorer(_) | CenterTab::Settings | CenterTab::Editor(_) => None,
+            CenterTab::Explorer(_)
+            | CenterTab::Settings
+            | CenterTab::Editor(_)
+            | CenterTab::Status => None,
         }
     }
 
@@ -2222,11 +2629,7 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(terminal) = self.active_terminal(cx) {
-            terminal.update(cx, |terminal, cx| {
-                terminal.step_find(SearchDirection::Down, cx)
-            });
-        }
+        self.step_terminal_find(SearchDirection::Down, cx);
     }
 
     fn on_find_previous_in_terminal(
@@ -2235,11 +2638,20 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(terminal) = self.active_terminal(cx) {
-            terminal.update(cx, |terminal, cx| {
-                terminal.step_find(SearchDirection::Up, cx)
-            });
-        }
+        self.step_terminal_find(SearchDirection::Up, cx);
+    }
+
+    /// The next match in the terminal's find bar. With the bar closed the
+    /// key is the program's: F3 is Midnight Commander's 查看 (issue #145).
+    fn step_terminal_find(&mut self, direction: SearchDirection, cx: &mut Context<Self>) {
+        let Some(terminal) = self
+            .active_terminal(cx)
+            .filter(|terminal| terminal.read(cx).is_finding())
+        else {
+            cx.propagate();
+            return;
+        };
+        terminal.update(cx, |terminal, cx| terminal.step_find(direction, cx));
     }
 
     fn on_dismiss_terminal_find(
@@ -2256,6 +2668,35 @@ impl Workspace {
     fn on_clear_terminal(&mut self, _: &ClearTerminal, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(terminal) = self.active_terminal(cx) {
             terminal.update(cx, |terminal, cx| terminal.clear(cx));
+        }
+    }
+
+    fn on_scroll_terminal_page_up(
+        &mut self,
+        _: &ScrollTerminalPageUp,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_terminal_page(true, cx);
+    }
+
+    fn on_scroll_terminal_page_down(
+        &mut self,
+        _: &ScrollTerminalPageDown,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_terminal_page(false, cx);
+    }
+
+    /// A page of the terminal's scrollback (issue #148). A full-screen
+    /// program has none, so there the key is its, as less's Shift+PageUp.
+    fn scroll_terminal_page(&mut self, up: bool, cx: &mut Context<Self>) {
+        let scrolled = self.active_terminal(cx).is_some_and(|terminal| {
+            terminal.update(cx, |terminal, cx| terminal.scroll_page(up, cx))
+        });
+        if !scrolled {
+            cx.propagate();
         }
     }
 
@@ -2305,6 +2746,62 @@ impl Workspace {
         }
     }
 
+    // The keys for the commands of a remote terminal's tab work on the one
+    // in front, as 撰写窗格 and the right sidebar do (issue #137).
+
+    fn on_duplicate_front_terminal(
+        &mut self,
+        _: &DuplicateFrontTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(terminal) = self.tool_terminal(cx) {
+            self.on_duplicate_terminal(&DuplicateTerminal(terminal.id), window, cx);
+        }
+    }
+
+    fn on_open_front_terminal_sftp(
+        &mut self,
+        _: &OpenFrontTerminalSftp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(terminal) = self.tool_terminal(cx) {
+            self.on_open_sftp_from_terminal(&OpenSftpFromTerminal(terminal.id), window, cx);
+        }
+    }
+
+    fn on_toggle_front_sync_browsing(
+        &mut self,
+        _: &ToggleFrontSyncBrowsing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(CenterTab::Explorer(id)) = self.active_tab else {
+            return;
+        };
+        let Some(panel) = self.explorers.get(&id) else {
+            return;
+        };
+        let on = !panel.read(cx).sync_browsing();
+        self.on_explorer_action(
+            &ExplorerAction::new(id, ExplorerCommand::SyncBrowsing { on }),
+            window,
+            cx,
+        );
+    }
+
+    fn on_reconnect_front_terminal(
+        &mut self,
+        _: &ReconnectFrontTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(terminal) = self.tool_terminal(cx) {
+            self.on_reconnect_terminal(&ReconnectTerminal(terminal.id), window, cx);
+        }
+    }
+
     fn on_new_host(&mut self, _: &NewHost, window: &mut Window, cx: &mut Context<Self>) {
         open_host_dialog(
             None,
@@ -2334,6 +2831,18 @@ impl Workspace {
 
     fn on_quick_connect(&mut self, _: &QuickConnect, window: &mut Window, cx: &mut Context<Self>) {
         open_quick_connect_dialog(self.store.clone(), self.focus_handle.clone(), window, cx);
+    }
+
+    /// 在主机列表中定位, from a tab's menu: the host list shown, the
+    /// host's row selected and unfolded to. Not for a temporary host,
+    /// which is in no list.
+    fn on_reveal_host(&mut self, action: &RevealHost, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.read(cx).saved_host(action.0).is_none() {
+            return;
+        }
+        self.show_sidebar(SidebarMode::Hosts, window, cx);
+        self.host_panel
+            .update(cx, |panel, cx| panel.reveal_host(action.0, window, cx));
     }
 
     fn on_edit_host(&mut self, action: &EditHost, window: &mut Window, cx: &mut Context<Self>) {
@@ -2536,13 +3045,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dock_area.update(cx, |area, cx| {
-            area.toggle_dock(DockPlacement::Left, window, cx);
-        });
-        if !self.dock_area.read(cx).is_dock_open(DockPlacement::Left) {
-            self.focus_center(window, cx);
-        }
-        cx.notify();
+        self.toggle_sidebar(window, cx);
     }
 
     fn on_maximize_window(
@@ -2617,14 +3120,20 @@ impl Workspace {
         });
     }
 
-    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.dock_area.read(cx).is_dock_open(DockPlacement::Left) {
-            self.dock_area.update(cx, |area, cx| {
-                area.toggle_dock(DockPlacement::Left, window, cx);
-            });
-        }
-        self.sidebar
-            .update(cx, |sidebar, cx| sidebar.focus_search(window, cx));
+    /// Saved like any setting; applying it lays the host tree's rows out
+    /// again.
+    fn on_toggle_host_details(
+        &mut self,
+        _: &ToggleHostDetails,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.update(cx, |settings, cx| {
+            settings.update(
+                |settings| settings.host_details = !settings.host_details,
+                cx,
+            )
+        });
     }
 
     /// The interface larger or smaller, through the settings (外观 › 界面字号),
@@ -2705,7 +3214,11 @@ fn new_terminal_panel(
         window,
         |this, _, event: &TerminalPanelEvent, window, cx| match event {
             TerminalPanelEvent::Input(id, input) => {
+                this.note_paste(input, cx);
                 this.broadcast_input(CenterTab::Terminal(*id), input, cx);
+            }
+            TerminalPanelEvent::Copied(count) => {
+                this.show_status_note(StatusNote::Copied(*count), Some(STATUS_NOTE_DURATION), cx);
             }
             TerminalPanelEvent::Activated(terminal_id, _) => this.set_active_tab(
                 Some(this.selected_terminal_pane(CenterTab::Terminal(*terminal_id), cx)),
@@ -2752,16 +3265,17 @@ fn new_terminal_panel(
                     this.check_directory_follow(*terminal_id, window, cx);
                 }
                 // 文件 comes back with its terminal: a channel on the new
-                // connection, whatever the old one's state.
-                if let Some(panel) = this.file_sidebar(*terminal_id).cloned()
-                    && panel.read(cx).can_reconnect()
-                {
-                    let id = panel.read(cx).id();
-                    this.on_explorer_action(
-                        &ExplorerAction::new(id, ExplorerCommand::Reconnect),
-                        window,
-                        cx,
-                    );
+                // connection, whatever the old one's state, once what it
+                // still runs on the old one is done.
+                if let Some(panel) = this.file_sidebar(*terminal_id).cloned() {
+                    panel.update(cx, |panel, cx| panel.terminal_connected(window, cx));
+                }
+            }
+            // The server ended the shell, maybe for want of input (`TMOUT`):
+            // 文件's transfers go on, and its connection with them.
+            TerminalPanelEvent::ShellExited(terminal_id) => {
+                if let Some(panel) = this.file_sidebar(*terminal_id).cloned() {
+                    panel.update(cx, |panel, cx| panel.shell_exited(window, cx));
                 }
             }
             TerminalPanelEvent::PromptRequested(terminal_id, host_id, prompt) => this
@@ -2788,6 +3302,9 @@ fn new_terminal_panel(
             }
             TerminalPanelEvent::FilesDropped(terminal_id, files) => {
                 this.upload_dropped(*terminal_id, files, window, cx)
+            }
+            TerminalPanelEvent::NeedsLegacyAlgorithms(terminal_id, _) => {
+                this.offer_legacy_algorithms(LegacyTab::Terminal(*terminal_id), window, cx)
             }
         },
     );
@@ -2873,8 +3390,18 @@ fn new_explorer_panel(
             cx,
         )
     });
-    let subscription = cx.subscribe_in(
-        &panel,
+    let subscription = subscribe_explorer(&panel, window, cx);
+    (panel, subscription)
+}
+
+/// What the workspace does as an explorer, tab or 文件, says what happened.
+fn subscribe_explorer(
+    panel: &Entity<ExplorerPanel>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Subscription {
+    cx.subscribe_in(
+        panel,
         window,
         |this, _, event: &ExplorerPanelEvent, window, cx| match event {
             ExplorerPanelEvent::Activated(id) => {
@@ -2890,9 +3417,10 @@ fn new_explorer_panel(
                 if this.active_tab == Some(CenterTab::Explorer(*id)) {
                     this.set_active_tab(None, window, cx);
                 }
-                let sidebars = this.file_sidebars.len();
+                let sidebars = this.file_sidebars.len() + this.local_file_sidebars.len();
                 this.file_sidebars.retain(|_, sidebar| sidebar != id);
-                if this.file_sidebars.len() != sidebars {
+                this.local_file_sidebars.retain(|_, sidebar| sidebar != id);
+                if this.file_sidebars.len() + this.local_file_sidebars.len() != sidebars {
                     // The right sidebar lets go of it.
                     this.sync_tool_sidebar(window, cx);
                 }
@@ -2921,6 +3449,9 @@ fn new_explorer_panel(
                     cx.notify();
                 }
             }
+            ExplorerPanelEvent::NeedsLegacyAlgorithms(id, _) => {
+                this.offer_legacy_algorithms(LegacyTab::Explorer(*id), window, cx)
+            }
             ExplorerPanelEvent::PromptRequested(id, host_id, generation, prompt) => this.enqueue_prompt(
                 PromptOwner::Sftp(*id, *generation),
                 *host_id,
@@ -2931,9 +3462,11 @@ fn new_explorer_panel(
             ExplorerPanelEvent::EditFile(id, location, file) => {
                 this.open_editor(*id, location.clone(), file.clone(), window, cx)
             }
+            ExplorerPanelEvent::CopyNotice(id, notice) => {
+                this.on_copy_notice(*id, notice, window, cx)
+            }
         },
-    );
-    (panel, subscription)
+    )
 }
 
 fn new_local_terminal_panel(
@@ -2949,7 +3482,11 @@ fn new_local_terminal_panel(
         window,
         |this, panel, event: &LocalTerminalPanelEvent, window, cx| match event {
             LocalTerminalPanelEvent::Input(id, input) => {
+                this.note_paste(input, cx);
                 this.broadcast_input(CenterTab::LocalTerminal(*id), input, cx);
+            }
+            LocalTerminalPanelEvent::Copied(count) => {
+                this.show_status_note(StatusNote::Copied(*count), Some(STATUS_NOTE_DURATION), cx);
             }
             LocalTerminalPanelEvent::Activated(id) => {
                 this.set_active_tab(
@@ -2961,6 +3498,10 @@ fn new_local_terminal_panel(
             }
             LocalTerminalPanelEvent::Closed(id) => {
                 this.keep_what_it_shows(*id, panel, cx);
+                // Its 文件 goes with it; local files' editors stay.
+                if let Some(files) = this.local_file_sidebar(*id).cloned() {
+                    files.update(cx, |files, cx| files.close(window, cx));
+                }
                 this.local_terminals.remove(id);
                 this.saved_terminals.remove(id);
                 if this.front_saved_terminal == Some(*id) {
@@ -2982,6 +3523,10 @@ fn new_local_terminal_panel(
             }
             LocalTerminalPanelEvent::WorkingDirectory(id, folder) => {
                 this.on_local_terminal_moved(*id, folder, cx);
+                if let Some(files) = this.local_file_sidebar(*id).cloned() {
+                    let folder = folder.to_string_lossy().into_owned();
+                    files.update(cx, |files, cx| files.follow_directory(folder, window, cx));
+                }
             }
             LocalTerminalPanelEvent::Notice(id, notice) => {
                 this.on_terminal_notice(CenterTab::LocalTerminal(*id), notice, window, cx)
@@ -2994,8 +3539,16 @@ fn new_local_terminal_panel(
     (panel, subscription)
 }
 
+/// The workspace's own region, where its commands are handled: an owner
+/// outside its dispatch path, such as a dialog, sends them here.
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = match self.active_tab {
             // A terminal tells its own connection, to the host as it took it.
             Some(CenterTab::Terminal(id)) => match self.terminals.get(&id) {
@@ -3072,6 +3625,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_send_compose_interrupt))
             .on_action(cx.listener(Self::on_toggle_broadcast_keys))
             .on_action(cx.listener(Self::on_edit_host))
+            .on_action(cx.listener(Self::on_reveal_host))
             .on_action(cx.listener(Self::on_duplicate_host))
             .on_action(cx.listener(Self::on_move_host_node))
             .on_action(cx.listener(Self::on_delete_host))
@@ -3079,6 +3633,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_new_group))
             .on_action(cx.listener(Self::on_import_ssh_config))
             .on_action(cx.listener(Self::on_import_known_hosts))
+            .on_action(cx.listener(Self::on_import_tabby))
+            .on_action(cx.listener(Self::on_import_xshell))
+            .on_action(cx.listener(Self::on_import_mobaxterm))
+            .on_action(cx.listener(Self::on_import_securecrt))
+            .on_action(cx.listener(Self::on_import_electerm))
+            .on_action(cx.listener(Self::on_export_ssh_config))
+            .on_action(cx.listener(Self::on_export_group_ssh_config))
             .on_action(cx.listener(Self::on_expand_all_groups))
             .on_action(cx.listener(Self::on_collapse_all_groups))
             .on_action(cx.listener(Self::on_new_child_group))
@@ -3086,14 +3647,27 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_delete_group))
             .on_action(cx.listener(Self::on_connect_host))
             .on_action(cx.listener(Self::on_duplicate_terminal))
+            .on_action(cx.listener(Self::on_set_proxy_mode))
+            .on_action(cx.listener(Self::on_edit_proxy_server))
             .on_action(cx.listener(Self::on_connect_group))
+            .on_action(cx.listener(Self::on_connect_hosts))
+            .on_action(cx.listener(Self::on_copy_host_addresses))
+            .on_action(cx.listener(Self::on_copy_host_ids))
+            .on_action(cx.listener(Self::on_delete_hosts))
             .on_action(cx.listener(Self::on_reconnect_terminal))
             .on_action(cx.listener(Self::on_disconnect_terminal))
+            .on_action(cx.listener(Self::on_duplicate_front_terminal))
+            .on_action(cx.listener(Self::on_open_front_terminal_sftp))
+            .on_action(cx.listener(Self::on_reconnect_front_terminal))
+            .on_action(cx.listener(Self::on_toggle_front_sync_browsing))
             .on_action(cx.listener(Self::on_send_break))
             .on_action(cx.listener(Self::on_open_explorer))
+            .on_action(cx.listener(Self::on_open_sftp_from_terminal))
+            .on_action(cx.listener(Self::on_open_sftp_from_explorer))
             .on_action(cx.listener(Self::on_explorer_action))
             .on_action(cx.listener(Self::on_explorer_shortcut))
             .on_action(cx.listener(Self::on_close_terminal))
+            .on_action(cx.listener(Self::on_close_ended_terminal))
             .on_action(cx.listener(Self::on_close_explorer))
             .on_action(cx.listener(Self::on_close_editor))
             .on_action(cx.listener(Self::on_editor_action))
@@ -3104,11 +3678,31 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_disable_app_lock))
             .on_action(cx.listener(Self::on_lock_app))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_open_status))
+            .on_action(cx.listener(Self::on_close_status))
+            .on_action(cx.listener(Self::on_choose_status_hosts))
+            .on_action(cx.listener(Self::on_show_hosts_on_status))
+            .on_action(cx.listener(Self::on_remove_hosts_from_status))
+            .on_action(cx.listener(Self::on_show_status_details))
+            .on_action(cx.listener(Self::on_show_status_gpu))
+            .on_action(cx.listener(Self::on_show_status_containers))
+            .on_action(cx.listener(Self::on_close_status_details))
+            .on_action(cx.listener(Self::on_show_previous_status_host))
+            .on_action(cx.listener(Self::on_show_next_status_host))
+            .on_action(cx.listener(Self::on_sort_status_processes))
+            .on_action(cx.listener(Self::on_sort_status_containers))
+            .on_action(cx.listener(Self::on_filter_status_hosts))
+            .on_action(cx.listener(Self::on_flip_status_ring))
+            .on_action(cx.listener(Self::on_answer_status_prompt))
+            .on_action(cx.listener(Self::on_reconnect_status_host))
+            .on_action(cx.listener(Self::on_open_terminal_from_status))
+            .on_action(cx.listener(Self::on_open_sftp_from_status))
             .on_action(cx.listener(Self::on_install_cli_command))
             .on_action(cx.listener(Self::on_remove_cli_command))
             .on_action(cx.listener(Self::on_install_agent_skill))
             .on_action(cx.listener(Self::on_set_file_size_format))
             .on_action(cx.listener(Self::on_toggle_hidden_files))
+            .on_action(cx.listener(Self::on_toggle_host_details))
             .on_action(cx.listener(Self::on_remove_agent_skill))
             .on_action(cx.listener(Self::on_refresh_cli_integration))
             .on_action(cx.listener(Self::on_check_for_updates))
@@ -3117,10 +3711,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_restart_to_update))
             .on_action(cx.listener(Self::on_open_download_page))
             .on_action(cx.listener(Self::on_open_changelog))
+            .on_action(cx.listener(Self::on_open_promotion))
             .on_action(cx.listener(Self::on_set_up_sync))
             .on_action(cx.listener(Self::on_set_up_sync_in))
             .on_action(cx.listener(Self::on_set_up_webdav_sync))
             .on_action(cx.listener(Self::on_set_up_s3_sync))
+            .on_action(cx.listener(Self::on_set_up_sync_with_code))
+            .on_action(cx.listener(Self::on_show_sync_setup_code))
             .on_action(cx.listener(Self::on_change_sync_login))
             .on_action(cx.listener(Self::on_sync_now))
             .on_action(cx.listener(Self::on_review_sync))
@@ -3133,6 +3730,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_previous_tab))
             .on_action(cx.listener(Self::on_switch_to_tab))
+            .on_action(cx.listener(Self::on_show_tab))
+            .on_action(cx.listener(Self::on_show_connection_log))
             .on_action(cx.listener(Self::on_close_tabs))
             .on_action(cx.listener(Self::on_rename_terminal))
             .on_action(cx.listener(Self::on_rename_explorer))
@@ -3147,6 +3746,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_find_previous_in_terminal))
             .on_action(cx.listener(Self::on_dismiss_terminal_find))
             .on_action(cx.listener(Self::on_clear_terminal))
+            .on_action(cx.listener(Self::on_record_terminal))
+            .on_action(cx.listener(Self::on_stop_recording_terminal))
+            .on_action(cx.listener(Self::on_send_with_xmodem))
+            .on_action(cx.listener(Self::on_send_with_ymodem))
+            .on_action(cx.listener(Self::on_receive_with_xmodem))
+            .on_action(cx.listener(Self::on_receive_with_ymodem))
+            .on_action(cx.listener(Self::on_scroll_terminal_page_up))
+            .on_action(cx.listener(Self::on_scroll_terminal_page_down))
             .on_action(cx.listener(Self::on_toggle_host_panel))
             .on_action(cx.listener(Self::on_maximize_window))
             .on_action(cx.listener(Self::on_restore_window))
@@ -3164,6 +3771,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_kill_tmux_session))
             .on_action(cx.listener(Self::on_toggle_directory_follow))
             .on_action(cx.listener(Self::on_install_directory_follow))
+            .on_action(cx.listener(Self::on_allow_legacy_algorithms))
+            .on_action(cx.listener(Self::on_allow_legacy_algorithms_in_explorer))
             .on_action(cx.listener(Self::on_toggle_monitor_detail))
             .on_action(cx.listener(Self::on_refresh_connections))
             .on_action(cx.listener(Self::on_refresh_processes))
@@ -3171,11 +3780,34 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_end_process))
             .on_action(cx.listener(Self::on_show_process))
             .on_action(cx.listener(Self::on_refresh_services))
+            .on_action(cx.listener(Self::on_new_ai_provider))
+            .on_action(cx.listener(Self::on_edit_ai_provider))
+            .on_action(cx.listener(Self::on_delete_ai_provider))
+            .on_action(cx.listener(Self::on_set_default_ai_model))
+            .on_action(cx.listener(Self::on_set_assistant_approval))
+            .on_action(cx.listener(Self::on_set_conversation_approval))
+            .on_action(cx.listener(Self::on_set_conversation_run_in))
+            .on_action(cx.listener(Self::on_use_ai_model))
+            .on_action(cx.listener(Self::on_open_assistant_settings))
+            .on_action(cx.listener(Self::on_send_assistant_message))
+            .on_action(cx.listener(Self::on_stop_assistant))
+            .on_action(cx.listener(Self::on_continue_assistant))
+            .on_action(cx.listener(Self::on_new_assistant_conversation))
+            .on_action(cx.listener(Self::on_open_assistant_conversation))
+            .on_action(cx.listener(Self::on_delete_assistant_conversation))
+            .on_action(cx.listener(Self::on_delete_all_assistant_conversations))
+            .on_action(cx.listener(Self::on_run_assistant_call))
+            .on_action(cx.listener(Self::on_deny_assistant_call))
+            .on_action(cx.listener(Self::on_insert_assistant_call))
+            .on_action(cx.listener(Self::on_toggle_assistant_call_details))
+            .on_action(cx.listener(Self::on_open_assistant_link))
+            .on_action(cx.listener(Self::on_copy_assistant_text))
             .on_action(cx.listener(Self::on_show_service))
             .on_action(cx.listener(Self::on_control_service))
             .on_action(cx.listener(Self::on_refresh_history))
             .on_action(cx.listener(Self::on_enter_command))
             .on_action(cx.listener(Self::on_copy_command))
+            .on_action(cx.listener(Self::on_choose_history_file))
             .on_action(cx.listener(Self::on_new_terminal_group))
             .on_action(cx.listener(Self::on_rename_terminal_group))
             .on_action(cx.listener(Self::on_delete_terminal_group))
@@ -3202,21 +3834,20 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_show_docker_object))
             .on_action(cx.listener(Self::on_control_containers))
             .on_action(cx.listener(Self::on_remove_docker_object))
-            .on_action(cx.listener(Self::on_show_hosts))
-            .on_action(cx.listener(Self::on_show_forwards))
+            .on_action(cx.listener(Self::on_toggle_host_list))
+            .on_action(cx.listener(Self::on_toggle_forward_list))
             .on_action(cx.listener(Self::on_new_forward))
             .on_action(cx.listener(Self::on_edit_forward))
             .on_action(cx.listener(Self::on_delete_forward))
             .on_action(cx.listener(Self::on_start_forward))
             .on_action(cx.listener(Self::on_stop_forward))
-            .on_action(cx.listener(Self::on_show_credentials))
+            .on_action(cx.listener(Self::on_toggle_credential_list))
             .on_action(cx.listener(Self::on_new_credential))
             .on_action(cx.listener(Self::on_generate_credential_key))
             .on_action(cx.listener(Self::on_edit_credential))
             .on_action(cx.listener(Self::on_copy_credential_public_key))
             .on_action(cx.listener(Self::on_delete_credential))
             .on_action(cx.listener(Self::on_toggle_theme))
-            .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
@@ -3257,12 +3888,6 @@ impl Render for Workspace {
                         ))
                     }),
             )
-            .child(status)
-            .children(Root::render_sheet_layer(window, cx))
-            .children(Root::render_dialog_layer(window, cx))
-            .children(
-                Root::render_notification_layer(window, cx)
-                    .map(|layer| deferred(layer).with_priority(NOTIFICATION_PRIORITY)),
-            )
+            .child(WorkspaceStatusBar::new(status, self.status_note))
     }
 }

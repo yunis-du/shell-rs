@@ -2,7 +2,7 @@
 //! 备注, passwords in the keychain and 测试连接.
 
 use crate::support::*;
-use shellrs::host::SerialSettings;
+use shellrs::host::{Backspace, SendDelay, SerialSettings};
 
 #[gpui_kit::test]
 async fn a_host_without_a_password_says_what_it_tries_and_is_saved_as_such(
@@ -41,6 +41,44 @@ async fn a_host_without_a_password_says_what_it_tries_and_is_saved_as_such(
         assert_eq!(
             store.login(host.id).unwrap().method,
             LoginMethod::NoPassword
+        );
+    });
+}
+
+/// The user name sits beside the password or the credential, and takes
+/// the row alone when there is neither.
+#[gpui_kit::test]
+async fn the_user_sits_beside_the_password_or_the_credential(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace_with_store(cx, HostStore::empty());
+    in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));
+    let beside = |window: &mut gpui_kit::Window, left: &'static str, right: &'static str| {
+        let (left, right) = (window.find(left).bounds(), window.find(right).bounds());
+        assert_eq!(left.origin.y, right.origin.y, "same row");
+        assert!(
+            left.origin.x + left.size.width <= right.origin.x,
+            "left of it"
+        );
+        left.size.width
+    };
+    let mut half = gpui_kit::px(0.);
+    in_frame(cx, handle, |window, cx| {
+        half = beside(window, "host-user", "host-password");
+        window.within("host-auth-source").click(1usize, cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        beside(window, "host-credential-user", "host-credential");
+        window.within("host-auth-source").click(2usize, cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        let user = window.find("host-user").bounds();
+        assert!(user.size.width > half * 1.8, "{user:?} against {half:?}");
+        // As wide as the address and its port together.
+        let address = window.find("host-address").bounds();
+        let port = window.find("host-port").bounds();
+        assert_eq!(user.origin.x, address.origin.x);
+        assert_eq!(
+            user.origin.x + user.size.width,
+            port.origin.x + port.size.width
         );
     });
 }
@@ -327,6 +365,66 @@ async fn deleting_a_jump_host_leaves_the_connection_behind_it_alone(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+async fn a_host_reached_through_a_proxy_command_keeps_the_command(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace_with_store(cx, HostStore::empty());
+    in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-name", cx);
+        window.input("app", cx);
+        window.click("host-address", cx);
+        window.input("app.example.com", cx);
+        window.within("host-route").click(3usize, cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find("host-route-note").label(),
+            Some(
+                "ShellRS 运行这条命令，经它的标准输入输出连到主机，同 OpenSSH 的 \
+                 ProxyCommand。%h、%p、%r 换成地址、端口和用户名。"
+            )
+        );
+        window.click("commit", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("form-error").label(), Some("请填写代理命令"));
+        window.click("host-proxy-command", cx);
+        window.input("cloudflared access ssh --hostname %h", cx);
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    cx.update(|cx| {
+        let store = workspace.read(cx).store().read(cx);
+        assert_eq!(
+            store.hosts()[0].route,
+            Route::ProxyCommand(shellrs::host::ProxyCommandSettings::new(
+                "cloudflared access ssh --hostname %h"
+            ))
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn a_telnet_host_is_offered_no_proxy_command(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace_with_store(cx, HostStore::empty());
+    in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.within("host-route").try_find(3usize).is_some());
+        window.within("host-route").click(3usize, cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find("host-proxy-command").visible());
+        window.within("host-protocol").click(1usize, cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        // Back to direct: what a Telnet host can take.
+        let routes = window.within("host-route");
+        assert!(routes.try_find(3usize).is_none());
+        assert_eq!(routes.find(0usize).selected(), Some(true));
+        assert!(window.try_find("host-proxy-command").is_none());
+    });
+}
+
+#[gpui_kit::test]
 async fn a_host_behind_a_proxy_keeps_the_proxys_password_in_the_keychain(cx: &mut TestAppContext) {
     let secrets = Arc::new(InMemorySecretStore::default());
     let tester = Arc::new(FakeConnectionTester::default());
@@ -363,11 +461,12 @@ async fn a_host_behind_a_proxy_keeps_the_proxys_password_in_the_keychain(cx: &mu
         // The proxy's login is below the window's fold.
         let position = window.find("host-proxy-port").bounds().center();
         window.dispatch_event(
-            gpui_kit::ScrollWheelEvent {
+            gpui_kit::ScrollEvent {
                 position,
                 delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-300.))),
                 modifiers: gpui_kit::Modifiers::default(),
                 touch_phase: gpui_kit::TouchPhase::Moved,
+                source: gpui_kit::ScrollSource::Pointer,
             }
             .to_platform_input(),
             cx,
@@ -467,9 +566,7 @@ async fn an_edit_leaves_open_tabs_as_they_took_the_host(cx: &mut TestAppContext)
         );
     });
 
-    in_frame(cx, handle, |window, cx| {
-        window.click(("reconnect", 1_u64), cx)
-    });
+    dispatch_from_workspace(cx, handle, ReconnectTerminal(RemoteTerminalId(1)));
     cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
         factory.starts() == 2
     })
@@ -693,15 +790,24 @@ async fn new_host_dialog_validates_then_inserts(cx: &mut TestAppContext) {
         assert!(window.find("commit").visible());
         assert!(window.try_find("form-error").is_none());
 
-        // The address and its port share a row; the name above them and the
-        // user name below each take the row's whole width.
-        let [name, host, port, user] = ["host-name", "host-address", "host-port", "host-user"]
-            .map(|id| window.find(id).bounds());
+        // The address and its port share a row, and so do the user name and
+        // its password below them; the name above takes the row's whole
+        // width.
+        let [name, host, port, user, password] = [
+            "host-name",
+            "host-address",
+            "host-port",
+            "host-user",
+            "host-password",
+        ]
+        .map(|id| window.find(id).bounds());
         assert_eq!(host.top(), port.top());
         assert!(host.right() < port.left() && host.size.width > port.size.width);
         assert!(name.bottom() < host.top() && user.top() > host.bottom());
         assert_eq!((name.left(), name.right()), (host.left(), port.right()));
-        assert_eq!((user.left(), user.right()), (name.left(), name.right()));
+        assert_eq!(user.top(), password.top());
+        assert_eq!((user.left(), password.right()), (name.left(), name.right()));
+        assert!(user.right() < password.left());
 
         // An empty form is rejected and the dialog stays open. The commit
         // action is dispatched deferred, so the error shows after effects run.
@@ -1169,4 +1275,633 @@ async fn a_dialogs_choices_are_equal_segments_of_one_track(cx: &mut TestAppConte
         assert_eq!(group.find(0usize).selected(), Some(false));
         assert!(window.find("host-credential").visible());
     });
+}
+
+/// Scroll the host dialog's body down, from over `anchor`: what is below
+/// the window's fold comes up.
+fn scroll_dialog_down(window: &mut gpui_kit::Window, anchor: &'static str, cx: &mut App) {
+    let position = window.find(anchor).bounds().center();
+    window.dispatch_event(
+        gpui_kit::ScrollEvent {
+            position,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-600.))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        }
+        .to_platform_input(),
+        cx,
+    );
+}
+
+#[gpui_kit::test]
+async fn one_time_codes_are_folded_under_advanced_and_kept_in_the_keychain(
+    cx: &mut TestAppContext,
+) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let tester = Arc::new(FakeConnectionTester::default());
+    let (handle, workspace) = open_workspace_with_tester(
+        cx,
+        HostStore::empty().with_secrets(secrets.clone()),
+        tester.clone(),
+    );
+    in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));
+    in_frame(cx, handle, |window, cx| {
+        // Folded away at first.
+        assert!(window.try_find("host-advanced").is_some());
+        assert!(window.try_find("host-totp").is_none());
+        window.click("host-name", cx);
+        window.input("bastion", cx);
+        window.click("host-address", cx);
+        window.input("10.0.0.9", cx);
+        window.click("host-password", cx);
+        window.input("hunter2", cx);
+        scroll_dialog_down(window, "host-notes", cx);
+    });
+    in_frame(cx, handle, |window, cx| window.click("host-advanced", cx));
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-totp").checked(), Some(false));
+        assert!(window.try_find("host-totp-secret").is_none());
+        // What unfolded is below the fold.
+        scroll_dialog_down(window, "host-notes", cx);
+    });
+    in_frame(cx, handle, |window, cx| window.click("host-totp", cx));
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-totp").checked(), Some(true));
+        scroll_dialog_down(window, "host-notes", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find("host-totp-prompt").visible());
+        window.click("commit", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("form-error").label(), Some("填写 OTP 密钥"));
+        window.click("host-totp-secret", cx);
+        window.input("JBSW1Y3DP", cx);
+        window.click("commit", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find("form-error").label(),
+            Some("OTP 密钥不是有效的 Base32")
+        );
+        window.click("host-totp-secret", cx);
+        window.press("secondary-a", cx);
+        window.input("jbsw y3dp ehpk 3pxp", cx);
+        window.click("host-totp-prompt", cx);
+        window.input("OTP verification code", cx);
+        window.click("test-connection", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        window.render_frame(cx);
+        tester.totps().len() == 1
+    })
+    .await;
+    // 测试连接 fills in codes from the secret typed, saved or not.
+    let tested = tester.totps();
+    let [(Some(totp), Some(typed))] = tested.as_slice() else {
+        panic!("the test fills in no codes: {tested:?}");
+    };
+    assert_eq!(totp.prompt.as_deref(), Some("OTP verification code"));
+    assert_eq!(typed, "JBSWY3DPEHPK3PXP");
+
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    wait_for_dialog_to_close(cx, handle).await;
+    let host = cx.update(|cx| workspace.read(cx).store().read(cx).hosts()[0].clone());
+    assert_eq!(
+        host.totp,
+        Some(TotpSettings {
+            prompt: Some("OTP verification code".into()),
+        })
+    );
+    // Written as it is kept, and only in the keychain.
+    assert_eq!(
+        secrets
+            .get(&host.totp_secret())
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some("JBSWY3DPEHPK3PXP")
+    );
+    assert!(!format!("{host:?}").contains("JBSWY3DP"));
+    let login = cx.update(|cx| workspace.read(cx).store().read(cx).login(host.id).unwrap());
+    assert_eq!(login.totp.unwrap().secret, host.totp_secret());
+}
+
+#[gpui_kit::test]
+async fn a_host_with_one_time_codes_opens_unfolded_and_turning_them_off_forgets_the_secret(
+    cx: &mut TestAppContext,
+) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let mut store = HostStore::empty();
+    let id = store.insert_unnotified(
+        HostDraft::new("bastion", "10.0.0.9", 22, "root", AuthKind::Password, None).with_totp(
+            Some(TotpSettings {
+                prompt: Some("OTP verification code".into()),
+            }),
+        ),
+    );
+    let secret = store.host(id).unwrap().totp_secret();
+    secrets.set(&secret, "JBSWY3DPEHPK3PXP").unwrap();
+    let (handle, workspace) = open_workspace_with_store(cx, store.with_secrets(secrets.clone()));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(EditHost(id)), cx);
+    })
+    .unwrap();
+    // The saved secret is read on a background thread, then fills the field.
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-totp").checked(), Some(true));
+        assert_eq!(
+            window.find("host-totp-prompt").value(),
+            Some("OTP verification code")
+        );
+        scroll_dialog_down(window, "host-notes", cx);
+    });
+    in_frame(cx, handle, |window, cx| window.click("host-totp", cx));
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("host-totp-secret").is_none());
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    cx.update(|cx| {
+        let store = workspace.read(cx).store().read(cx);
+        assert_eq!(store.host(id).unwrap().totp, None);
+    });
+    assert!(secrets.get(&secret).unwrap().is_none());
+}
+
+/// 「高级设置」 holds what the protocol has: one-time codes and login
+/// commands for SSH, login rules for Telnet, and what Backspace sends for
+/// every host.
+#[gpui_kit::test]
+async fn advanced_settings_are_the_protocol_s(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace_with_store(cx, HostStore::empty());
+    for (protocol, codes, rules) in [
+        (1usize, false, true),
+        (2usize, false, false),
+        (0usize, true, false),
+    ] {
+        in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));
+        in_frame(cx, handle, |window, cx| {
+            window.within("host-protocol").click(protocol, cx)
+        });
+        in_frame(cx, handle, |window, cx| {
+            scroll_dialog_down(window, "host-notes", cx)
+        });
+        in_frame(cx, handle, |window, cx| window.click("host-advanced", cx));
+        in_frame(cx, handle, |window, cx| {
+            scroll_dialog_down(window, "host-notes", cx)
+        });
+        in_frame(cx, handle, |window, _| {
+            assert!(window.try_find("host-advanced").is_some(), "{protocol}");
+            // DEL and UTF-8 to begin with, side by side.
+            assert_eq!(
+                window.find("host-backspace").value(),
+                Some("DEL（默认）"),
+                "{protocol}"
+            );
+            assert_eq!(
+                window.find("host-charset").value(),
+                Some("UTF-8（默认）"),
+                "{protocol}"
+            );
+            let (backspace, charset) = (
+                window.find("host-backspace").bounds(),
+                window.find("host-charset").bounds(),
+            );
+            assert_eq!(backspace.origin.y, charset.origin.y, "{protocol}");
+            assert!(backspace.origin.x < charset.origin.x, "{protocol}");
+            assert_eq!(window.try_find("host-totp").is_some(), codes, "{protocol}");
+            assert_eq!(
+                window.try_find("host-login-commands").is_some(),
+                codes,
+                "{protocol}"
+            );
+            assert_eq!(
+                window.try_find("host-login-rule-add").is_some(),
+                rules,
+                "{protocol}"
+            );
+        });
+        in_frame(cx, handle, |window, cx| window.press("escape", cx));
+        wait_for_dialog_to_close(cx, handle).await;
+    }
+}
+
+/// Issue #188 and #102: a Telnet switch's `enable`, its password kept in
+/// the keychain only, and Backspace as Ctrl+H.
+#[gpui_kit::test]
+async fn a_telnet_host_s_login_rules_wait_send_and_keep_a_password_in_the_keychain(
+    cx: &mut TestAppContext,
+) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let (handle, workspace) =
+        open_workspace_with_store(cx, HostStore::empty().with_secrets(secrets.clone()));
+    in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.within("host-protocol").click(1usize, cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-address", cx);
+        window.input("10.0.0.5", cx);
+        scroll_dialog_down(window, "host-notes", cx);
+    });
+    in_frame(cx, handle, |window, cx| window.click("host-advanced", cx));
+    in_frame(cx, handle, |window, cx| {
+        scroll_dialog_down(window, "host-notes", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find("host-login-rules-empty").label(),
+            Some("还没有命令")
+        );
+        window.click("host-login-rule-add", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-login-rule-add", cx)
+    });
+    // Typed in the wrong order, then the second moved up.
+    in_frame(cx, handle, |window, cx| {
+        window.click(("host-login-rule-expect", 0_u64), cx);
+        window.input("Password:", cx);
+        window.click(("host-login-rule-hidden", 0_u64), cx);
+        window.click(("host-login-rule-expect", 1_u64), cx);
+        window.input("Switch>", cx);
+        window.click(("host-login-rule-send", 1_u64), cx);
+        window.input("enable", cx);
+        window.click(("host-login-rule-up", 1_u64), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.within("host-backspace").click("input", cx)
+    });
+    for key in ["down", "enter"] {
+        in_frame(cx, handle, |window, cx| window.press(key, cx));
+    }
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-backspace").value(), Some("Ctrl+H"));
+        window.click("commit", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find("form-error").label(),
+            Some("第 2 条命令勾选了「密码」，填写要发送的密码")
+        );
+        window.click(("host-login-rule-send", 0_u64), cx);
+        window.input("en4ble", cx);
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    let host = cx.update(|cx| workspace.read(cx).store().read(cx).hosts()[0].clone());
+    let rules: Vec<_> = host
+        .login_rules
+        .iter()
+        .map(|rule| (rule.expect.to_string(), rule.send.to_string(), rule.hidden))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            ("Switch>".to_string(), "enable".to_string(), false),
+            ("Password:".to_string(), String::new(), true),
+        ]
+    );
+    assert_eq!(host.backspace, Backspace::ControlH);
+    // Only in the keychain.
+    let secret = host.login_rule_secret(&host.login_rules[1].id);
+    assert_eq!(
+        secrets.get(&secret).unwrap().as_deref().map(String::as_str),
+        Some("en4ble")
+    );
+    assert!(!format!("{host:?}").contains("en4ble"));
+
+    // It opens unfolded with the rules; an edit keeps the password, and
+    // deleting its rule takes it from the keychain.
+    in_frame(cx, handle, |window, cx| {
+        window.click(("host-row", host.id.0), cx);
+        window.dispatch_action(Box::new(EditHost(host.id)), cx)
+    });
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, cx| {
+        scroll_dialog_down(window, "host-notes", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find(("host-login-rule-hidden", 1_u64)).checked(),
+            Some(true)
+        );
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    assert!(secrets.get(&secret).unwrap().is_some());
+    in_frame(cx, handle, |window, cx| {
+        window.click(("host-row", host.id.0), cx);
+        window.dispatch_action(Box::new(EditHost(host.id)), cx)
+    });
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, cx| {
+        scroll_dialog_down(window, "host-notes", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-backspace").value(), Some("Ctrl+H"));
+        window.click(("host-login-rule-remove", 1_u64), cx);
+        window.within("host-backspace").click("input", cx);
+    });
+    for key in ["up", "enter"] {
+        in_frame(cx, handle, |window, cx| window.press(key, cx));
+    }
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    wait_for_dialog_to_close(cx, handle).await;
+    let host = cx.update(|cx| workspace.read(cx).store().read(cx).hosts()[0].clone());
+    assert_eq!(host.login_rules.len(), 1);
+    assert_eq!(host.backspace, Backspace::Delete);
+    cx.run_until_parked();
+    assert!(secrets.get(&secret).unwrap().is_none());
+}
+
+/// 编码格式 (issue #117): chosen under 高级设置, kept with the host, and
+/// shown again, unfolded, when it is edited.
+#[gpui_kit::test]
+async fn a_host_s_charset_is_chosen_under_advanced_and_kept(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace_with_store(cx, HostStore::empty());
+    in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-address", cx);
+        window.input("10.0.0.5", cx);
+        scroll_dialog_down(window, "host-notes", cx);
+    });
+    in_frame(cx, handle, |window, cx| window.click("host-advanced", cx));
+    in_frame(cx, handle, |window, cx| {
+        scroll_dialog_down(window, "host-notes", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.within("host-charset").click("input", cx)
+    });
+    for key in ["down", "enter"] {
+        in_frame(cx, handle, |window, cx| window.press(key, cx));
+    }
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-charset").value(), Some("GBK（简体中文）"));
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    let host = cx.update(|cx| workspace.read(cx).store().read(cx).hosts()[0].clone());
+    assert_eq!(host.charset, shellrs::host::Charset::Gbk);
+
+    in_frame(cx, handle, |window, cx| {
+        window.click(("host-row", host.id.0), cx);
+        window.dispatch_action(Box::new(EditHost(host.id)), cx)
+    });
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, cx| {
+        scroll_dialog_down(window, "host-notes", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-charset").value(), Some("GBK（简体中文）"));
+        window.within("host-charset").click("input", cx);
+    });
+    for key in ["up", "enter"] {
+        in_frame(cx, handle, |window, cx| window.press(key, cx));
+    }
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    wait_for_dialog_to_close(cx, handle).await;
+    let host = cx.update(|cx| workspace.read(cx).store().read(cx).hosts()[0].clone());
+    assert_eq!(host.charset, shellrs::host::Charset::Utf8);
+}
+
+#[gpui_kit::test]
+async fn old_algorithms_are_allowed_under_advanced_tested_and_kept(cx: &mut TestAppContext) {
+    let tester = Arc::new(FakeConnectionTester::default());
+    let (handle, workspace) = open_workspace_with_tester(cx, HostStore::empty(), tester.clone());
+    in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("host-legacy-algorithms").is_none());
+        window.click("host-address", cx);
+        window.input("10.0.0.9", cx);
+        scroll_dialog_down(window, "host-notes", cx);
+    });
+    in_frame(cx, handle, |window, cx| window.click("host-advanced", cx));
+    in_frame(cx, handle, |window, cx| {
+        scroll_dialog_down(window, "host-notes", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-legacy-algorithms").checked(), Some(false));
+        window.click("host-legacy-algorithms", cx);
+    });
+    // 测试连接 offers them as saving would.
+    in_frame(cx, handle, |window, cx| window.click("test-connection", cx));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        !tester.legacy_algorithms().is_empty()
+    })
+    .await;
+    assert_eq!(tester.legacy_algorithms(), [true]);
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    wait_for_dialog_to_close(cx, handle).await;
+    let allowed = |cx: &mut TestAppContext| {
+        cx.update(|cx| workspace.read(cx).store().read(cx).hosts()[0].legacy_algorithms)
+    };
+    assert!(allowed(cx));
+
+    // A host that allows them opens with 「高级设置」 unfolded, ticked.
+    let id = cx.update(|cx| workspace.read(cx).store().read(cx).hosts()[0].id);
+    in_frame(cx, handle, |window, cx| {
+        window.click(("host-row", id.0), cx);
+        window.dispatch_action(Box::new(EditHost(id)), cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        scroll_dialog_down(window, "host-notes", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-legacy-algorithms").checked(), Some(true));
+        window.click("host-legacy-algorithms", cx);
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    assert!(!allowed(cx));
+}
+
+/// 网络设备 / 受限 Shell under 「高级设置」, kept, and its host's
+/// connections told (issue #102).
+#[gpui_kit::test]
+async fn a_network_device_opens_its_shell_alone(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace_with_store(cx, HostStore::empty());
+    in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("host-shell-only").is_none());
+        window.click("host-address", cx);
+        window.input("10.0.0.5", cx);
+        scroll_dialog_down(window, "host-notes", cx);
+    });
+    in_frame(cx, handle, |window, cx| window.click("host-advanced", cx));
+    in_frame(cx, handle, |window, cx| {
+        scroll_dialog_down(window, "host-notes", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-shell-only").checked(), Some(false));
+        window.click("host-shell-only", cx);
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    let host = cx.update(|cx| workspace.read(cx).store().read(cx).hosts()[0].clone());
+    assert!(host.shell_only);
+    let login = cx.update(|cx| workspace.read(cx).store().read(cx).login(host.id).unwrap());
+    assert!(login.shell_only);
+
+    // It opens unfolded, ticked.
+    in_frame(cx, handle, |window, cx| {
+        window.click(("host-row", host.id.0), cx);
+        window.dispatch_action(Box::new(EditHost(host.id)), cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        scroll_dialog_down(window, "host-notes", cx)
+    });
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(window.find("host-shell-only").checked(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+async fn login_commands_are_folded_under_advanced_and_come_back_when_edited(
+    cx: &mut TestAppContext,
+) {
+    let (handle, workspace) = open_workspace_with_store(cx, HostStore::empty());
+    in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("host-login-commands").is_none());
+        window.click("host-address", cx);
+        window.input("10.0.0.9", cx);
+        scroll_dialog_down(window, "host-notes", cx);
+    });
+    in_frame(cx, handle, |window, cx| window.click("host-advanced", cx));
+    in_frame(cx, handle, |window, cx| {
+        scroll_dialog_down(window, "host-notes", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find("host-login-commands").visible());
+        window.click("host-login-commands", cx);
+        // Enter starts a new line; it does not submit the dialog.
+        window.press("enter", cx);
+        window.input("sudo -i", cx);
+        window.press("enter", cx);
+        window.input("cd /srv/app", cx);
+        window.press("enter", cx);
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    let typed = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let store = workspace.read(cx).store().read(cx);
+            store.hosts()[0].login_commands.to_string()
+        })
+    };
+    // Without the blank lines around them.
+    assert_eq!(typed(cx), "sudo -i\ncd /srv/app");
+    let id = cx.update(|cx| workspace.read(cx).store().read(cx).hosts()[0].id);
+    let edit = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, cx| {
+            window.click(("host-row", id.0), cx);
+            window.dispatch_action(Box::new(EditHost(id)), cx)
+        });
+        in_frame(cx, handle, |window, cx| {
+            scroll_dialog_down(window, "host-notes", cx)
+        });
+    };
+
+    // A host that types something opens with 「高级设置」 unfolded, and
+    // what it types in the field: saved untouched, it stays.
+    edit(cx);
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find("host-login-commands").visible());
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    assert_eq!(typed(cx), "sudo -i\ncd /srv/app");
+
+    edit(cx);
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-login-commands", cx);
+        window.press("secondary-a", cx);
+        window.press("backspace", cx);
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    assert_eq!(typed(cx), "");
+}
+
+/// 行延迟 and 字符延迟 under 「高级设置」: refused out of range, the
+/// section unfolded to put them right; kept; and a host that waits opens
+/// with them shown.
+#[gpui_kit::test]
+async fn send_delays_are_set_under_advanced_and_kept(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace_with_store(cx, HostStore::empty());
+    let saved = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .store()
+                .read(cx)
+                .hosts()
+                .first()
+                .map(|host| (host.id, host.send_delay))
+        })
+    };
+    let to_the_end = |cx: &mut TestAppContext| {
+        for _ in 0..2 {
+            in_frame(cx, handle, |window, cx| {
+                scroll_dialog_down(window, "host-notes", cx)
+            });
+        }
+    };
+    in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("host-line-delay").is_none());
+        window.click("host-address", cx);
+        window.input("10.0.0.5", cx);
+        scroll_dialog_down(window, "host-notes", cx);
+    });
+    in_frame(cx, handle, |window, cx| window.click("host-advanced", cx));
+    to_the_end(cx);
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-line-delay").value(), Some(""));
+        window.click("host-line-delay", cx);
+        window.input("20000", cx);
+        window.click("host-character-delay", cx);
+        window.input("10", cx);
+        window.click("commit", cx);
+    });
+    cx.run_until_parked();
+    // Over the limit: nothing saved, the field still there.
+    assert_eq!(saved(cx), None);
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find("host-line-delay").visible());
+        window.click("host-line-delay", cx);
+        window.press("secondary-a", cx);
+        window.input("200", cx);
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    let (id, delay) = saved(cx).unwrap();
+    assert_eq!(delay, SendDelay::new(200, 10));
+
+    // A host that waits opens with 「高级设置」 unfolded; emptied, it waits no
+    // more.
+    in_frame(cx, handle, |window, cx| {
+        window.click(("host-row", id.0), cx);
+        window.dispatch_action(Box::new(EditHost(id)), cx)
+    });
+    cx.run_until_parked();
+    to_the_end(cx);
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-line-delay").value(), Some("200"));
+        assert_eq!(window.find("host-character-delay").value(), Some("10"));
+        for field in ["host-line-delay", "host-character-delay"] {
+            window.click(field, cx);
+            window.press("secondary-a", cx);
+            window.press("backspace", cx);
+        }
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    assert_eq!(saved(cx).unwrap().1, SendDelay::default());
 }

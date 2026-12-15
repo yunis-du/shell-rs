@@ -2,6 +2,7 @@
 //! stopping and reconnecting a forward.
 
 use crate::support::*;
+use gpui_kit::Focusable as _;
 
 /// A local forward through a seeded host: `port` on this machine to the
 /// database behind the server.
@@ -70,21 +71,10 @@ async fn the_title_bar_switches_the_sidebar_between_hosts_and_forwards(cx: &mut 
     // The dock's title bar and toolbar follow the list.
     assert!(showing(cx, "new-forward"));
     assert!(!showing(cx, "new-group"));
-    // What both lists share stays.
-    assert!(showing(cx, "open-settings"));
     in_frame(cx, handle, |window, _| {
         assert_eq!(window.find("show-hosts").checked(), Some(false));
         assert_eq!(window.find("show-forwards").checked(), Some(true));
         assert_eq!(window.find("forward-empty").label(), Some("还没有端口转发"));
-    });
-
-    // The search shortcut goes to the list that is up.
-    in_frame(cx, handle, |window, cx| {
-        window.activate_window();
-        window.dispatch_action(Box::new(FocusSearch), cx);
-    });
-    in_frame(cx, handle, |window, _| {
-        assert_eq!(window.find("forward-search").focused(), Some(true));
     });
 
     // Hidden, the sidebar marks neither; picking a list brings it back.
@@ -98,14 +88,6 @@ async fn the_title_bar_switches_the_sidebar_between_hosts_and_forwards(cx: &mut 
     in_frame(cx, handle, |window, cx| window.click("show-hosts", cx));
     assert!(showing(cx, "host-search"));
     assert!(!showing(cx, "forward-search"));
-    // And the host list still takes its own commands.
-    in_frame(cx, handle, |window, cx| {
-        window.activate_window();
-        window.dispatch_action(Box::new(FocusSearch), cx);
-    });
-    in_frame(cx, handle, |window, _| {
-        assert_eq!(window.find("host-search").focused(), Some(true));
-    });
 }
 
 #[gpui_kit::test]
@@ -334,10 +316,15 @@ async fn a_forward_starts_and_stops_from_its_row_and_from_the_keyboard(cx: &mut 
     assert_eq!(runs[0].rule.id, first);
     assert_eq!(runs[0].host, HostId(DB_01));
     in_frame(cx, handle, |window, _| {
-        // The title bar says a forward is running, whatever list is up.
+        // The title bar says a forward is running, whatever list is up, to
+        // assistive technology: no count beside the icon (issue #170).
         assert_eq!(
             window.find("show-forwards").label(),
             Some("端口转发，1 条运行中")
+        );
+        assert_eq!(
+            window.find("show-forwards").bounds().size,
+            window.find("show-hosts").bounds().size
         );
     });
 
@@ -446,7 +433,7 @@ async fn a_forward_question_is_answered_in_a_dialog_and_declining_stops_the_forw
 async fn stopping_a_forward_takes_its_open_question_with_it(cx: &mut TestAppContext) {
     let (store, id) = store_with_forward();
     let provider = Arc::new(FakeForwardProvider::with_script(ForwardScript::AsksTrust));
-    let (handle, _) = open_workspace_with_forwards(cx, store, provider.clone());
+    let (handle, workspace) = open_workspace_with_forwards(cx, store, provider.clone());
     cx.run_until_parked();
     show_forwards(cx, handle).await;
     in_frame(cx, handle, |window, cx| {
@@ -456,9 +443,11 @@ async fn stopping_a_forward_takes_its_open_question_with_it(cx: &mut TestAppCont
         window.try_find("cancel").is_some()
     })
     .await;
-    // Stopped from elsewhere while the question is up.
+    // Stopped from elsewhere while the question is up: the question holds
+    // the focus, so the command goes to the workspace that owns it.
     in_frame(cx, handle, |window, cx| {
-        window.dispatch_action(Box::new(StopForward(id)), cx);
+        let owner = workspace.focus_handle(cx);
+        owner.dispatch_action(&StopForward(id), window, cx);
     });
     cx.wait_for(handle.into(), Duration::from_secs(2), |window, _| {
         window.try_find("cancel").is_none()

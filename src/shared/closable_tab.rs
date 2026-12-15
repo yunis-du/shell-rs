@@ -1,12 +1,15 @@
+use super::tab_list::TabStrip;
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::base::ElementExt as _;
 
+use gpui_kit::component::dock::PanelId;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    menu::{ContextMenuExt as _, PopupMenu},
+    menu::PopupMenu,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -63,11 +66,13 @@ pub struct ClosableTabTitle {
     id: ElementId,
     leading: AnyElement,
     label: SharedString,
+    trailing: Option<AnyElement>,
     close: Option<(ElementId, Box<dyn Action>)>,
     menu: Option<MenuBuilder>,
     modified: bool,
     connection_state: Option<ConnectionState>,
-    terminal_drop: Option<CenterTab>,
+    terminal_drop: Option<(CenterTab, FocusHandle)>,
+    listed: Option<(CenterTab, PanelId)>,
 }
 
 impl ClosableTabTitle {
@@ -82,12 +87,28 @@ impl ClosableTabTitle {
             id: id.into(),
             leading: leading.into_any_element(),
             label: label.into(),
+            trailing: None,
             close: None,
             menu: None,
             modified: false,
             connection_state: None,
             terminal_drop: None,
+            listed: None,
         }
+    }
+
+    /// Say which center tab this title is on, and the panel that draws it,
+    /// so the tab bar can list the tab when it does not fit (`TabStrip`).
+    pub fn listed(mut self, tab: CenterTab, panel: EntityId) -> Self {
+        self.listed = Some((tab, PanelId::from(panel)));
+        self
+    }
+
+    /// Show a status indicator after the label (and modified dot) and before
+    /// the close button.
+    pub fn trailing(mut self, trailing: impl IntoElement) -> Self {
+        self.trailing = Some(trailing.into_any_element());
+        self
     }
 
     /// Show this tab's own connection state, never its host's aggregate state:
@@ -107,8 +128,8 @@ impl ClosableTabTitle {
         self
     }
 
-    pub(crate) fn terminal_pane_target(mut self, tab: CenterTab) -> Self {
-        self.terminal_drop = Some(tab);
+    pub(crate) fn terminal_pane_target(mut self, tab: CenterTab, focus: FocusHandle) -> Self {
+        self.terminal_drop = Some((tab, focus));
         self
     }
 
@@ -166,6 +187,7 @@ impl RenderOnce for ClosableTabTitle {
                         .bg(cx.theme().muted_foreground),
                 )
             })
+            .when_some(self.trailing, |row, trailing| row.child(trailing))
             .when_some(self.close, |row, (id, action)| {
                 row.child(
                     Button::new(id)
@@ -180,8 +202,23 @@ impl RenderOnce for ClosableTabTitle {
                         }),
                 )
             });
+        let label = self.label.clone();
         div()
             .id(self.id)
+            // Where the title lands against the tab bar's viewport says
+            // whether the tab fits; the bar offers the ones that do not.
+            .when_some(self.listed, |title, (tab, panel)| {
+                title.child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            TabStrip::measured(panel, tab, label, bounds, window, cx)
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
             // The first click selects the tab as usual.
             .on_click(|event, window, cx| {
                 if event.click_count() == 2 {
@@ -196,9 +233,11 @@ impl RenderOnce for ClosableTabTitle {
                     }
                 })
             })
-            .when_some(self.terminal_drop, |title, tab| {
+            .when_some(self.terminal_drop, |title, (tab, focus)| {
                 let visible_bounds = Rc::new(Cell::new(Bounds::default()));
                 title
+                    // Selecting the already active tab does not trigger set_active.
+                    .on_click(move |_, window, cx| crate::app::focus_content(&focus, window, cx))
                     .on_prepaint({
                         let visible_bounds = visible_bounds.clone();
                         move |bounds, window, _| {

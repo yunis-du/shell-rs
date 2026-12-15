@@ -1,5 +1,7 @@
 # ShellRS 使用手册
 
+> 本文保留了分支的分屏、命令片段和全局编码说明。新版功能和快捷键请参阅[分章手册](manual/zh/index.md)。主机指定的非 UTF-8 编码优先于全局设置。
+
 [返回 README](../README.zh-CN.md) · [English](manual.md)
 
 基于 GPUI Kit 的中文 SSH 主机管理工具，提供持久化的主机与分组、可在多台主机间共用的登录凭据、本地终端、SSH 多终端、对标 WinSCP 的 SFTP 双栏浏览器和 SSH 端口转发。

@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -25,22 +27,29 @@ use unicode_width::UnicodeWidthChar as _;
 
 use crate::app::{
     CatalogIcon, ClearTerminal, CopyTerminal, DismissTerminalFind, FindInTerminal,
-    FindNextInTerminal, FindPreviousInTerminal, PasteTerminal, SelectAllTerminal,
-    ToggleComposePane,
+    FindNextInTerminal, FindPreviousInTerminal, PasteTerminal, ReceiveWithXmodem,
+    ReceiveWithYmodem, RecordTerminal, SelectAllTerminal, SendWithXmodem, SendWithYmodem,
+    StopRecordingTerminal, ToggleComposePane, parse_keys,
 };
 use crate::connection::{ConnectionPromptReply, Latency};
+use crate::host::{Backspace, SendDelay};
 use crate::i18n::{UiLocale, t};
 
 use super::box_drawing::{self, CellMetrics};
 use super::font;
+use super::held_keys::RepeatingKeys;
+use super::local_shell::dropped_paths;
 use super::mouse::{self, MouseReport, ReportButton, ReportKind};
 use super::powerline::Separator;
+use super::recording::RecordingOutcome;
 use super::scrollbar::ScrollbackHandle;
 use super::search::SearchMark;
+use super::send::delayed_steps;
 use super::{
-    RightClick, SearchDirection, SharedTerminalTransportFactory, TerminalColors, TerminalEngine,
-    TerminalEvent, TerminalFont, TerminalInput, TerminalInputEvent, TerminalInteraction,
-    TerminalLifecycle, TerminalSize, TerminalSnapshot, TerminalStatus, TerminalTheme, ZmodemReply,
+    ClickAction, ModemTransfer, SearchDirection, SharedTerminalTransportFactory,
+    TerminalBackground, TerminalColors, TerminalEngine, TerminalEvent, TerminalFont, TerminalInput,
+    TerminalInputEvent, TerminalInteraction, TerminalLifecycle, TerminalSize, TerminalSnapshot,
+    TerminalStatus, TerminalTheme, ZmodemReply,
 };
 
 pub const TERMINAL_KEY_CONTEXT: &str = "Terminal";
@@ -139,13 +148,33 @@ struct FindBar {
     _subscription: Subscription,
 }
 
-gpui_kit::actions!(shellrs_terminal, [SendTab, SendBackTab]);
+gpui_kit::actions!(shellrs_terminal, [SendTab, SendBackTab, CopyIfSelected]);
 
-pub(crate) fn terminal_key_bindings() -> [KeyBinding; 2] {
-    [
+/// The terminal's keys that no setting changes.
+pub(crate) fn terminal_key_bindings() -> Vec<KeyBinding> {
+    let mut bindings = vec![
         KeyBinding::new("tab", SendTab, Some(TERMINAL_KEY_CONTEXT)),
         KeyBinding::new("shift-tab", SendBackTab, Some(TERMINAL_KEY_CONTEXT)),
-    ]
+    ];
+    // Shift+Insert pastes on Windows and Linux, as in Xshell, PuTTY and
+    // Windows Terminal, besides 粘贴's own key (issue #145); Ctrl+Insert
+    // copies what is selected, as in Xshell and Windows Terminal, and with
+    // nothing selected goes to the program. Selection tools, as Feishu's and
+    // Yuanbao's, press it to read what was selected (issue #158). A Mac
+    // keyboard has no Insert: there both go to the program.
+    if !cfg!(target_os = "macos") {
+        bindings.push(KeyBinding::new(
+            "shift-insert",
+            PasteTerminal,
+            Some(TERMINAL_KEY_CONTEXT),
+        ));
+        bindings.push(KeyBinding::new(
+            "ctrl-insert",
+            CopyIfSelected,
+            Some(TERMINAL_KEY_CONTEXT),
+        ));
+    }
+    bindings
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +312,9 @@ pub struct TerminalView {
     marked_selection: Range<usize>,
     viewport: Option<TerminalViewport>,
     ime_cursor_bounds: Option<Bounds<Pixels>>,
+    /// Where the input method was last told the cursor is, while the
+    /// terminal has the keys: see [`Self::set_viewport`].
+    ime_reported: Option<Bounds<Pixels>>,
     requested_size: TerminalSize,
     /// The gesture that started the selection, until the pointer is released.
     selecting: Option<SelectionType>,
@@ -295,7 +327,15 @@ pub struct TerminalView {
     context_menu: Option<(Entity<PopupMenu>, gpui_kit::Point<Pixels>)>,
     context_menu_subscription: Option<Subscription>,
     menu_items: Option<TerminalMenuItems>,
+    /// What the Backspace key sends: the host's choice, DEL for others.
+    backspace: Backspace,
+    /// 行延迟 and 字符延迟: the host's, none for others.
+    send_delay: SendDelay,
+    /// Text being sent a line and a character at a time. Another takes its
+    /// place; typing, or the terminal starting over, ends it.
+    sending: Option<Task<()>>,
     /// Files dropped on it are for ZMODEM: see [`Self::take_dropped_files`].
+    /// Otherwise their paths are pasted.
     takes_dropped_files: bool,
     reconnect_action: Option<Box<dyn Action>>,
     close_action: Option<Box<dyn Action>>,
@@ -304,6 +344,8 @@ pub struct TerminalView {
     reconnect_pending: bool,
     find: Option<FindBar>,
     cursor_visible: bool,
+    /// The recording badge's dot, lit or dimmed: it blinks.
+    recording_lit: bool,
     focused: bool,
     hovered_link: Option<HoveredLink>,
     /// The hovered link's address shows, the pointer having rested on it.
@@ -377,6 +419,16 @@ impl TerminalView {
                             this.cursor_visible = true;
                             cx.notify();
                         }
+                        // A recorder's light, focused or not; lit for good
+                        // where motion is to be reduced.
+                        let recording = this.engine.read(cx).recording().is_some();
+                        if recording && !cx.reduce_motion() {
+                            this.recording_lit = !this.recording_lit;
+                            cx.notify();
+                        } else if !this.recording_lit {
+                            this.recording_lit = true;
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -394,6 +446,7 @@ impl TerminalView {
             marked_selection: 0..0,
             viewport: None,
             ime_cursor_bounds: None,
+            ime_reported: None,
             requested_size: TerminalSize::DEFAULT,
             selecting: None,
             edge_scroll: None,
@@ -402,12 +455,16 @@ impl TerminalView {
             context_menu: None,
             context_menu_subscription: None,
             menu_items: None,
+            backspace: Backspace::Delete,
+            send_delay: SendDelay::default(),
+            sending: None,
             takes_dropped_files: false,
             reconnect_action: None,
             close_action: None,
             reconnect_pending: false,
             find: None,
             cursor_visible: true,
+            recording_lit: true,
             focused: false,
             hovered_link: None,
             link_tooltip: false,
@@ -457,6 +514,18 @@ impl TerminalView {
             .update(cx, |engine, cx| engine.restart_with_factory(factory, cx));
     }
 
+    /// Connect again with `factory`, what the terminal shows kept (issue
+    /// #162); see [`TerminalEngine::reconnect_with_factory`].
+    pub fn reconnect_with_factory(
+        &mut self,
+        factory: SharedTerminalTransportFactory,
+        cx: &mut Context<Self>,
+    ) {
+        self.reset_interaction();
+        self.engine
+            .update(cx, |engine, cx| engine.reconnect_with_factory(factory, cx));
+    }
+
     pub fn reply_to_prompt(&self, request_id: u64, reply: ConnectionPromptReply, cx: &App) {
         self.engine.read(cx).reply_to_prompt(request_id, reply);
     }
@@ -483,6 +552,7 @@ impl TerminalView {
         self.link_tooltip_task = None;
         self.reported_button = None;
         self.reported_cell = None;
+        self.sending = None;
     }
 
     pub fn shutdown(&mut self, cx: &mut Context<Self>) {
@@ -501,6 +571,11 @@ impl TerminalView {
 
     pub fn lifecycle(&self, cx: &App) -> TerminalLifecycle {
         self.engine.read(cx).lifecycle().clone()
+    }
+
+    /// What each connection told on its way (连接日志).
+    pub fn connection_log(&self, cx: &App) -> Entity<crate::shared::ConnectionLog> {
+        self.engine.read(cx).connection_log()
     }
 
     pub fn title(&self, cx: &App) -> Option<String> {
@@ -539,7 +614,7 @@ impl TerminalView {
         &self,
         command: String,
         cx: &App,
-    ) -> Option<std::sync::mpsc::Receiver<super::ExecResult>> {
+    ) -> Option<std::sync::mpsc::Receiver<super::ExecOutput>> {
         self.engine.read(cx).exec(command)
     }
 
@@ -552,15 +627,27 @@ impl TerminalView {
         self.engine.read(cx).snapshot().visible_text()
     }
 
-    pub fn copy_selection(&self, cx: &mut App) {
-        if let Some(text) = self
+    /// The last `lines` rows of output, as plain text, for the AI
+    /// assistant: history and screen, not just what is in view.
+    pub fn recent_text(&self, lines: usize, cx: &App) -> crate::terminal::TerminalText {
+        self.engine.read(cx).recent_text(lines)
+    }
+
+    /// Copy what is selected, and say whether anything was. The status bar
+    /// tells how many characters went.
+    pub fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self
             .engine
             .read(cx)
             .selection_text()
             .filter(|text| !text.is_empty())
-        {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
+        else {
+            return false;
+        };
+        let count = super::character_count(&text);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.emit(TerminalEvent::Copied(count));
+        true
     }
 
     /// Select all the text, the scrollback with it. With 选中复制 on, it
@@ -577,10 +664,10 @@ impl TerminalView {
         if !self.engine.read(cx).lifecycle().accepts_input() {
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(input) = cx.read_from_clipboard().as_ref().and_then(pasted) else {
             return;
         };
-        self.send_input(TerminalInput::Paste(text), cx);
+        self.send_input(input, cx);
     }
 
     /// Put `command` on the shell's input line, with `replace` in place of
@@ -593,7 +680,24 @@ impl TerminalView {
         replace: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), SharedString> {
-        self.engine.read(cx).enter_command(command, run, replace)?;
+        let delay = self.send_delay;
+        // Lines not run go on the line only as a bracketed paste, at once.
+        if delay.is_none() || (!run && command.contains('\n')) {
+            self.engine.read(cx).enter_command(command, run, replace)?;
+        } else {
+            self.engine.read(cx).takes_command()?;
+            let mut steps = Vec::new();
+            if replace {
+                steps.push((0, b"\x05\x15".to_vec()));
+            }
+            let text = if run {
+                format!("{command}\n")
+            } else {
+                command.to_owned()
+            };
+            steps.extend(delayed_steps(&text, delay));
+            self.send_spread(steps, cx);
+        }
         self.selecting = None;
         self.scroll_accumulator.reset();
         self.cursor_visible = true;
@@ -602,19 +706,69 @@ impl TerminalView {
     }
 
     /// Add the owner's items to the terminal's own in the context menu.
+    /// Have the Backspace key send what `backspace` says, as the host does.
+    pub fn set_backspace(&mut self, backspace: Backspace) {
+        self.backspace = backspace;
+    }
+
+    /// Send pastes and commands with the waits `delay` says, as the host
+    /// does.
+    pub fn set_send_delay(&mut self, delay: SendDelay) {
+        self.send_delay = delay;
+    }
+
+    /// Send `steps` in order, each after its wait, while the terminal takes
+    /// input.
+    fn send_spread(&mut self, steps: Vec<(u64, Vec<u8>)>, cx: &mut Context<Self>) {
+        self.sending = Some(cx.spawn(async move |this, cx| {
+            for (wait, bytes) in steps {
+                if wait > 0 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(wait))
+                        .await;
+                }
+                let sent = this.update(cx, |this, cx| this.engine.read(cx).send_user_input(bytes));
+                if !sent.unwrap_or(false) {
+                    break;
+                }
+            }
+        }));
+    }
+
     pub fn set_menu_items(&mut self, items: TerminalMenuItems) {
         self.menu_items = Some(items);
     }
 
     /// Tell of files dropped on the terminal ([`TerminalEvent::FilesDropped`]),
-    /// which a remote terminal uploads with ZMODEM.
+    /// which a remote terminal uploads with ZMODEM, instead of pasting their
+    /// paths as a local terminal does.
     pub fn take_dropped_files(&mut self) {
         self.takes_dropped_files = true;
+    }
+
+    /// Files dropped on the terminal: told of, or their paths pasted as
+    /// the shell reads them, as Terminal.app and Windows Terminal do (issue
+    /// #181). The terminal takes the focus, so typing goes on there.
+    fn drop_files(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        if self.takes_dropped_files {
+            cx.emit(TerminalEvent::FilesDropped(paths.paths().to_vec()));
+            return;
+        }
+        if paths.paths().is_empty() {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        self.send_input(TerminalInput::Paste(dropped_paths(paths.paths())), cx);
     }
 
     /// See [`TerminalEngine::zmodem_reply`].
     pub fn zmodem_reply(&self, reply: ZmodemReply, cx: &App) {
         self.engine.read(cx).zmodem_reply(reply);
+    }
+
+    /// See [`TerminalEngine::start_modem`].
+    pub fn start_modem(&self, transfer: ModemTransfer, cx: &App) -> Result<(), SharedString> {
+        self.engine.read(cx).start_modem(transfer)
     }
 
     /// See [`TerminalEngine::upload_dropped`].
@@ -631,12 +785,55 @@ impl TerminalView {
         Ok(())
     }
 
+    /// Whether the terminal is being recorded (录制当前终端).
+    pub fn is_recording(&self, cx: &App) -> bool {
+        self.engine.read(cx).recording().is_some()
+    }
+
+    /// Record what the terminal shows from now on into `file`, at `path`:
+    /// see [`TerminalEngine::start_recording`].
+    pub fn start_recording(
+        &mut self,
+        path: PathBuf,
+        file: File,
+        cx: &mut Context<Self>,
+    ) -> io::Result<(u64, RecordingOutcome)> {
+        self.recording_lit = true;
+        self.engine
+            .update(cx, |engine, cx| engine.start_recording(path, file, cx))
+    }
+
+    pub fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        self.engine
+            .update(cx, |engine, cx| engine.stop_recording(cx));
+    }
+
+    /// The recording numbered `id` could not go on: its file could not be
+    /// written.
+    pub fn recording_failed(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.engine
+            .update(cx, |engine, cx| engine.recording_failed(id, cx));
+    }
+
     /// Clear the screen and the scrollback, keeping the prompt line.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.selecting = None;
         self.scroll_accumulator.reset();
         self.engine
             .update(cx, |engine, cx| engine.clear_keeping_prompt(cx));
+    }
+
+    /// A page of the scrollback, as the wheel scrolls it (issue #148).
+    /// False in a full-screen program, which has none: the key is its.
+    pub fn scroll_page(&mut self, up: bool, cx: &mut Context<Self>) -> bool {
+        if self.engine.read(cx).mode().contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        // The text under the pointer moves on.
+        self.hover_link(None, cx);
+        self.engine
+            .update(cx, |engine, cx| engine.scroll_page(up, cx));
+        true
     }
 
     /// Open the find bar and put the cursor in it. An open bar selects its
@@ -686,6 +883,11 @@ impl TerminalView {
             input.select_all(window, cx);
         });
         cx.notify();
+    }
+
+    /// Whether its find bar is open.
+    pub fn is_finding(&self) -> bool {
+        self.find.is_some()
     }
 
     /// Focus the next match up or down. A query still being typed is searched
@@ -927,7 +1129,11 @@ impl TerminalView {
             self.engine.read(cx).write(bytes);
         }
         self.reported_cell = Some(cell);
-        if kind == ReportKind::Press && matches!(button, ReportButton::Left | ReportButton::Middle)
+        if kind == ReportKind::Press
+            && matches!(
+                button,
+                ReportButton::Left | ReportButton::Middle | ReportButton::Right
+            )
         {
             self.reported_button = Some(button);
         }
@@ -994,19 +1200,33 @@ impl TerminalView {
         if !self.lifecycle(cx).accepts_input() {
             return false;
         }
-        let engine = self.engine.read(cx);
-        let sent = match input {
+        let bytes = match input {
             TerminalInput::Key(key) => {
-                let Some(bytes) = encode_key(key, engine.mode()) else {
+                let mode = self.engine.read(cx).mode();
+                let Some(bytes) = encode_key(key, mode, self.backspace) else {
                     return false;
                 };
-                engine.send_user_input(bytes)
+                bytes
             }
-            TerminalInput::Bytes(bytes) => engine.send_user_input(bytes.clone()),
-            TerminalInput::Paste(text) => engine.paste(text),
+            TerminalInput::Bytes(bytes) => bytes.clone(),
+            TerminalInput::Paste(text) if self.send_delay.is_none() => {
+                if !self.engine.read(cx).paste(text) {
+                    return false;
+                }
+                Vec::new()
+            }
+            TerminalInput::Paste(text) => {
+                let steps = delayed_steps(text, self.send_delay);
+                self.send_spread(steps, cx);
+                Vec::new()
+            }
         };
-        if !sent {
-            return false;
+        if !bytes.is_empty() {
+            // Typing stops what is still being sent, Ctrl+C above all.
+            self.sending = None;
+            if !self.engine.read(cx).send_user_input(bytes) {
+                return false;
+            }
         }
         self.hover_link(None, cx);
         self.selecting = None;
@@ -1023,15 +1243,39 @@ impl TerminalView {
         self.engine.read(cx).prepare_for_user_input();
     }
 
-    /// Right-clicking does what 右键行为 says.
+    /// Right-clicking does what 右键行为 says, unless the program asked
+    /// for the mouse: the terminal element tells it and stops the click.
     fn right_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match TerminalInteraction::current(cx).right_click {
-            RightClick::Nothing => {}
-            RightClick::Paste => {
+        let action = TerminalInteraction::current(cx).right_click;
+        self.click(action, event, window, cx);
+    }
+
+    /// Middle-clicking does what 中键行为 says, unless the program asked
+    /// for the mouse: the terminal element tells it and stops the click.
+    fn middle_click(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = TerminalInteraction::current(cx).middle_click;
+        self.click(action, event, window, cx);
+    }
+
+    fn click(
+        &mut self,
+        action: ClickAction,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ClickAction::Nothing => {}
+            ClickAction::Paste => {
                 self.focus(window, cx);
                 self.paste_clipboard(cx);
             }
-            RightClick::Menu => self.open_context_menu(event, window, cx),
+            ClickAction::Menu => self.open_context_menu(event, window, cx),
         }
     }
 
@@ -1046,17 +1290,16 @@ impl TerminalView {
         let has_selection = engine.has_selection();
         let lifecycle = engine.lifecycle().clone();
         let can_clear = engine.accepts_clear();
+        let recording = engine.recording().is_some();
+        let can_transfer = lifecycle.accepts_input() && !engine.transferring();
         let can_paste = lifecycle.accepts_input()
-            && cx
-                .read_from_clipboard()
-                .and_then(|item| item.text())
-                .is_some();
+            && cx.read_from_clipboard().as_ref().and_then(pasted).is_some();
         let action_context = self.focus_handle.clone();
         let owner_items = self.menu_items.clone();
         let compose_shown = cx
             .try_global::<ComposePaneShown>()
             .is_some_and(|shown| shown.0);
-        let menu = PopupMenu::build(window, cx, move |menu, _, cx| {
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             let menu = menu
                 .action_context(action_context)
                 .menu_with_icon_and_disabled(
@@ -1093,6 +1336,60 @@ impl TerminalView {
                     Box::new(ClearTerminal),
                     !can_clear,
                 )
+                .map(|menu| {
+                    if recording {
+                        // In the red of the recording badge's dot: once it
+                        // records, stopping is what the user comes for.
+                        let red = cx.theme().danger;
+                        menu.menu_element_with_icon(
+                            Icon::new(CatalogIcon::CircleStop).text_color(red),
+                            Box::new(StopRecordingTerminal),
+                            move |_, _| {
+                                div()
+                                    .text_color(red)
+                                    .child(t!("terminal.menu.stop_recording"))
+                            },
+                        )
+                    } else {
+                        menu.menu_with_icon(
+                            t!("terminal.menu.record"),
+                            Icon::new(CatalogIcon::CircleDot),
+                            Box::new(RecordTerminal),
+                        )
+                    }
+                })
+                // XMODEM and YMODEM have nothing to find in the output, as
+                // ZMODEM has: the user starts them once the other end runs
+                // its side (issue #108).
+                .submenu_with_icon(
+                    Some(Icon::new(CatalogIcon::ArrowDownUp)),
+                    t!("terminal.menu.transfer"),
+                    window,
+                    cx,
+                    move |menu, _, _| {
+                        menu.menu_with_disabled(
+                            t!("terminal.menu.send_xmodem"),
+                            Box::new(SendWithXmodem),
+                            !can_transfer,
+                        )
+                        .menu_with_disabled(
+                            t!("terminal.menu.send_ymodem"),
+                            Box::new(SendWithYmodem),
+                            !can_transfer,
+                        )
+                        .separator()
+                        .menu_with_disabled(
+                            t!("terminal.menu.receive_xmodem"),
+                            Box::new(ReceiveWithXmodem),
+                            !can_transfer,
+                        )
+                        .menu_with_disabled(
+                            t!("terminal.menu.receive_ymodem"),
+                            Box::new(ReceiveWithYmodem),
+                            !can_transfer,
+                        )
+                    },
+                )
                 .menu_with_check(
                     t!("terminal.menu.compose"),
                     compose_shown,
@@ -1117,9 +1414,26 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn set_viewport(&mut self, viewport: TerminalViewport, ime_cursor_bounds: Bounds<Pixels>) {
+    /// Keep what was painted, and say whether to tell the input method
+    /// where the cursor is now: when the terminal has the keys (`typing`)
+    /// and the cursor moved, or the keys just came here.
+    ///
+    /// On X11 GPUI tells it only when the window gets the focus and as a
+    /// composition changes, and fcitx5 over XIM shows the composition in its
+    /// own window without telling of it: the candidates came up wherever
+    /// the cursor was when the window got the focus (issue #72).
+    fn set_viewport(
+        &mut self,
+        viewport: TerminalViewport,
+        ime_cursor_bounds: Bounds<Pixels>,
+        typing: bool,
+    ) -> bool {
         self.viewport = Some(viewport);
         self.ime_cursor_bounds = Some(ime_cursor_bounds);
+        let reported = typing.then_some(ime_cursor_bounds);
+        let moved = typing && self.ime_reported != reported;
+        self.ime_reported = reported;
+        moved
     }
 }
 
@@ -1167,8 +1481,8 @@ impl EntityInputHandler for TerminalView {
     }
 
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = item.text() {
-            self.send_input(TerminalInput::Paste(text), cx);
+        if let Some(input) = pasted(&item) {
+            self.send_input(input, cx);
         }
     }
 
@@ -1231,6 +1545,11 @@ impl EntityInputHandler for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = self.engine.read(cx).snapshot();
+        let recording = self
+            .engine
+            .read(cx)
+            .recording()
+            .map(|path| SharedString::from(path.display().to_string()));
         let font = TerminalFont::current(cx);
         let scrollback = ScrollbackHandle::new(
             self.engine.read(cx).scrollback(),
@@ -1264,13 +1583,17 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &SendBackTab, _, cx| {
                 this.send_user_input(b"\x1b[Z".to_vec(), cx);
             }))
+            // The selection stays, and with none the key goes on to
+            // `on_key_down`, which sends it to the program.
+            .on_action(cx.listener(|this, _: &CopyIfSelected, _, cx| {
+                if !this.copy_selection(cx) {
+                    cx.propagate();
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::right_click))
-            .when(self.takes_dropped_files, |terminal| {
-                terminal.on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| {
-                    cx.emit(TerminalEvent::FilesDropped(paths.paths().to_vec()));
-                }))
-            })
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::middle_click))
+            .on_drop(cx.listener(Self::drop_files))
             .child(element)
             .when_some(context_menu, |terminal, (menu, position)| {
                 terminal.child(
@@ -1302,13 +1625,19 @@ impl Render for TerminalView {
         // The find bar is the terminal's sibling, not its child: keys typed
         // into it must not bubble to the terminal's key handler, which would
         // send them to the shell (and Tab would hit `SendTab`).
+        let background = TerminalColors::current(cx).background();
         div()
             .relative()
             .size_full()
             .p_2()
             // The margin and the part of a cell the grid does not fill are
             // the terminal's too.
-            .bg(TerminalColors::current(cx).background())
+            .bg(background)
+            // Under the grid, which leaves its cells of the theme's color
+            // out while there is a picture.
+            .when_some(TerminalBackground::current(cx), |container, picture| {
+                container.children(TerminalBackground::layers(picture, background))
+            })
             // An I-beam over the text, as in other terminals; the scrollbar
             // and a link under the open key set their own pointer over it.
             .cursor_text()
@@ -1333,8 +1662,23 @@ impl Render for TerminalView {
                     )
                     .child(Scrollbar::vertical(&scrollback).id("terminal-scrollbar")),
             )
-            .when_some(self.find.as_ref(), |container, find| {
-                container.child(self.render_find_bar(find, cx))
+            // The find bar and the recording's badge share the top right
+            // corner, the badge below the bar.
+            .when(self.find.is_some() || recording.is_some(), |container| {
+                container.child(
+                    v_flex()
+                        .absolute()
+                        .top_2()
+                        .right_4()
+                        .items_end()
+                        .gap_1()
+                        .when_some(self.find.as_ref(), |corner, find| {
+                            corner.child(self.render_find_bar(find, cx))
+                        })
+                        .when_some(recording, |corner, path| {
+                            corner.child(self.render_recording_badge(path, cx))
+                        }),
+                )
             })
     }
 }
@@ -1358,6 +1702,40 @@ fn link_tooltip(uri: SharedString, window: &mut Window, cx: &mut App) -> AnyView
 }
 
 impl TerminalView {
+    /// 录制中, while the terminal is recorded: a dot that blinks as a
+    /// recorder's light, and the file it goes into on hover.
+    fn render_recording_badge(&self, path: SharedString, cx: &App) -> impl IntoElement {
+        let label = t!("terminal.recording.badge");
+        h_flex()
+            .id("terminal-recording")
+            .test_support()
+            .aria_label(label.clone())
+            // Over the text, like the find bar: a click here selects
+            // nothing underneath.
+            .occlude()
+            .gap_1p5()
+            .px_2()
+            .py_0p5()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .shadow_md()
+            .text_xs()
+            .text_color(cx.theme().popover_foreground)
+            .tooltip(move |window, cx| {
+                Tooltip::new(t!("terminal.recording.file", path = path.clone())).build(window, cx)
+            })
+            .child(
+                div()
+                    .size_2()
+                    .rounded_full()
+                    .bg(cx.theme().danger)
+                    .when(!self.recording_lit, |dot| dot.opacity(0.3)),
+            )
+            .child(label)
+    }
+
     fn render_find_bar(&self, find: &FindBar, cx: &App) -> impl IntoElement {
         let has_query = !find.input.read(cx).value().is_empty();
         let position = self
@@ -1371,9 +1749,6 @@ impl TerminalView {
             // Keep the terminal underneath from taking clicks on the bar,
             // which would move focus and start a selection there.
             .occlude()
-            .absolute()
-            .top_2()
-            .right_4()
             .w_80()
             .gap_1()
             .p_1()
@@ -1455,7 +1830,7 @@ struct TerminalPaintState {
     /// Box drawing and blocks, each clipped to its cell.
     drawn: Vec<(Bounds<Pixels>, PaintQuad)>,
     /// Solid Powerline glyphs, drawn independently of the terminal font.
-    separators: Vec<(Bounds<Pixels>, Path<Pixels>, Hsla)>,
+    separators: Vec<(Bounds<Pixels>, Path, Hsla)>,
     preedit: Vec<PreeditPaintCell>,
     cursor: Option<PaintQuad>,
     ime_cursor_bounds: Bounds<Pixels>,
@@ -1465,14 +1840,6 @@ struct PreeditPaintCell {
     bounds: Bounds<Pixels>,
     line: ShapedLine,
     background: PaintQuad,
-}
-
-impl IntoElement for TerminalElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for TerminalElement {
@@ -1530,6 +1897,10 @@ impl Element for TerminalElement {
         }
 
         let palette = TerminalPalette::new(cx);
+        // With a picture behind the terminal, a run of the theme's own
+        // background is left out to let it show; the veil over it has that
+        // color already.
+        let left_out = TerminalBackground::current(cx).map(|_| palette.background);
         let geometry = TerminalGeometry {
             bounds,
             cell_width,
@@ -1590,6 +1961,7 @@ impl Element for TerminalElement {
                         background_start..column,
                         row_index,
                         background_color.unwrap_or(palette.background),
+                        left_out,
                     );
                     background_start = column;
                     background_color = Some(cell_background);
@@ -1676,6 +2048,7 @@ impl Element for TerminalElement {
                 background_start..row.len(),
                 row_index,
                 background_color.unwrap_or(palette.background),
+                left_out,
             );
             let line = window.text_system().shape_line(
                 text.into(),
@@ -1753,13 +2126,18 @@ impl Element for TerminalElement {
     ) {
         window.handle_input(
             &self.focus_handle,
-            ElementInputHandler::new(bounds, self.view.clone()),
+            RepeatingKeys(ElementInputHandler::new(bounds, self.view.clone())),
             cx,
         );
         let view = self.view.clone();
         let viewport = state.viewport;
         let ime_cursor_bounds = state.ime_cursor_bounds;
-        view.update(cx, |view, _| view.set_viewport(viewport, ime_cursor_bounds));
+        let typing = self.focus_handle.is_focused(window) && window.is_window_active();
+        if view.update(cx, |view, _| {
+            view.set_viewport(viewport, ime_cursor_bounds, typing)
+        }) {
+            window.invalidate_character_coordinates();
+        }
 
         let mask = ContentMask { bounds };
         window.with_content_mask(Some(mask), |window| {
@@ -1826,7 +2204,9 @@ impl Element for TerminalElement {
         }
 
         // A click opens a link with ⌘ held; otherwise it goes to the program
-        // that asked for the mouse, or selects text.
+        // that asked for the mouse, or selects text. The program hears the
+        // middle and the right button too, as in xterm; when it does not,
+        // they go on to 中键行为 and 右键行为.
         window.on_mouse_event({
             let (hitbox, view, links) = (hitbox.clone(), view.clone(), links.clone());
             move |event: &MouseDownEvent, phase, window, cx| {
@@ -1839,6 +2219,7 @@ impl Element for TerminalElement {
                 let button = match event.button {
                     MouseButton::Left => ReportButton::Left,
                     MouseButton::Middle => ReportButton::Middle,
+                    MouseButton::Right => ReportButton::Right,
                     _ => return,
                 };
                 if button == ReportButton::Left
@@ -1861,6 +2242,11 @@ impl Element for TerminalElement {
                     let selection_type = match event.click_count {
                         2 => SelectionType::Semantic,
                         count if count >= 3 => SelectionType::Lines,
+                        // Alt (Option on a Mac) selects a rectangle, as in
+                        // PuTTY, Windows Terminal and Terminal.app (issue
+                        // #186). A program using the mouse still hears an
+                        // Alt click: Shift takes the mouse back, as always.
+                        _ if event.modifiers.alt => SelectionType::Block,
                         _ => SelectionType::Simple,
                     };
                     view.update(cx, |view, cx| {
@@ -1920,6 +2306,7 @@ impl Element for TerminalElement {
                 let button = match event.button {
                     MouseButton::Left => ReportButton::Left,
                     MouseButton::Middle => ReportButton::Middle,
+                    MouseButton::Right => ReportButton::Right,
                     _ => return,
                 };
                 let cell = viewport.nearest_cell(event.position);
@@ -1961,7 +2348,7 @@ impl Element for TerminalElement {
 
         let hitbox = state.hitbox.clone();
         let view = self.view.clone();
-        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if !phase.bubble() || !hitbox.should_handle_scroll(window) {
                 return;
             }
@@ -2165,14 +2552,17 @@ fn build_preedit(
     )
 }
 
+/// A run of cells in `color`; none for one in `left_out`, the color that
+/// is under the grid already.
 fn push_background(
     quads: &mut Vec<PaintQuad>,
     geometry: TerminalGeometry,
     columns: Range<usize>,
     row: usize,
     color: Hsla,
+    left_out: Option<Hsla>,
 ) {
-    if columns.is_empty() {
+    if columns.is_empty() || left_out == Some(color) {
         return;
     }
     quads.push(fill(
@@ -2351,62 +2741,55 @@ fn rgb_to_hsla(color: Rgb) -> Hsla {
     rgb(((color.r as u32) << 16) | ((color.g as u32) << 8) | color.b as u32).into()
 }
 
-pub(crate) fn encode_key(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
+/// What 粘贴 sends for `item`: its text, as a paste. With an image and no
+/// text, the Ctrl+V key (issue #181): Claude Code and Codex read an image
+/// from the clipboard themselves when it is pressed, and nothing else
+/// reaches them from a clipboard without text.
+fn pasted(item: &ClipboardItem) -> Option<TerminalInput> {
+    if let Some(text) = item.text() {
+        return Some(TerminalInput::Paste(text));
+    }
+    item.entries()
+        .iter()
+        .any(|entry| matches!(entry, ClipboardEntry::Image(_)))
+        .then(|| TerminalInput::Key(parse_keys("ctrl-v").expect("Ctrl+V is a key")))
+}
+
+/// `keystroke` as the terminal sends it in `mode`, Backspace as
+/// `backspace` says: with Ctrl, the other of DEL and Ctrl+H, as xterm.
+pub(crate) fn encode_key(
+    keystroke: &Keystroke,
+    mode: TermMode,
+    backspace: Backspace,
+) -> Option<Vec<u8>> {
     if keystroke.modifiers.platform {
         return None;
     }
-    if mode.intersects(
+    let kitty = mode.intersects(
         TermMode::DISAMBIGUATE_ESC_CODES
             | TermMode::REPORT_EVENT_TYPES
             | TermMode::REPORT_ALL_KEYS_AS_ESC,
-    ) && let Some(sequence) = encode_kitty_key(keystroke)
-    {
+    );
+    if kitty && let Some(sequence) = encode_kitty_key(keystroke) {
         return Some(sequence);
     }
     let modifiers = keystroke.modifiers;
     let key = keystroke.key.as_str();
-    let app_cursor = mode.contains(TermMode::APP_CURSOR);
     let modifier = 1
         + u8::from(modifiers.shift)
         + u8::from(modifiers.alt) * 2
         + u8::from(modifiers.control) * 4;
-    let modified_csi = |final_byte: char| format!("\x1b[1;{modifier}{final_byte}").into_bytes();
+    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+    if let Some(sequence) = encode_named_key(key, modifier, app_cursor, kitty) {
+        return Some(sequence);
+    }
     let mut sequence = match key {
         "enter" => vec![b'\r'],
         "tab" if modifiers.shift => b"\x1b[Z".to_vec(),
         "tab" => vec![b'\t'],
-        "backspace" => vec![0x7f],
+        "backspace" if modifiers.control && backspace == Backspace::ControlH => vec![0x7f],
+        "backspace" => vec![backspace.byte()],
         "escape" => vec![0x1b],
-        "up" if modifier > 1 => modified_csi('A'),
-        "down" if modifier > 1 => modified_csi('B'),
-        "right" if modifier > 1 => modified_csi('C'),
-        "left" if modifier > 1 => modified_csi('D'),
-        "up" => if app_cursor { b"\x1bOA" } else { b"\x1b[A" }.to_vec(),
-        "down" => if app_cursor { b"\x1bOB" } else { b"\x1b[B" }.to_vec(),
-        "right" => if app_cursor { b"\x1bOC" } else { b"\x1b[C" }.to_vec(),
-        "left" => if app_cursor { b"\x1bOD" } else { b"\x1b[D" }.to_vec(),
-        "home" if modifier > 1 => modified_csi('H'),
-        "end" if modifier > 1 => modified_csi('F'),
-        // As xterm: zsh with oh-my-zsh turns the mode on and binds only
-        // these, terminfo's khome and kend (#70).
-        "home" => if app_cursor { b"\x1bOH" } else { b"\x1b[H" }.to_vec(),
-        "end" => if app_cursor { b"\x1bOF" } else { b"\x1b[F" }.to_vec(),
-        "insert" => b"\x1b[2~".to_vec(),
-        "delete" => b"\x1b[3~".to_vec(),
-        "pageup" => b"\x1b[5~".to_vec(),
-        "pagedown" => b"\x1b[6~".to_vec(),
-        "f1" => b"\x1bOP".to_vec(),
-        "f2" => b"\x1bOQ".to_vec(),
-        "f3" => b"\x1bOR".to_vec(),
-        "f4" => b"\x1bOS".to_vec(),
-        "f5" => b"\x1b[15~".to_vec(),
-        "f6" => b"\x1b[17~".to_vec(),
-        "f7" => b"\x1b[18~".to_vec(),
-        "f8" => b"\x1b[19~".to_vec(),
-        "f9" => b"\x1b[20~".to_vec(),
-        "f10" => b"\x1b[21~".to_vec(),
-        "f11" => b"\x1b[23~".to_vec(),
-        "f12" => b"\x1b[24~".to_vec(),
         _ if modifiers.control => {
             let character = keystroke.key_char.as_deref().unwrap_or(key);
             let byte = character.as_bytes().first().copied()?;
@@ -2425,10 +2808,67 @@ pub(crate) fn encode_key(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8
         _ if modifiers.alt => keystroke.key_char.as_ref()?.as_bytes().to_vec(),
         _ => return None,
     };
-    if modifiers.alt && !matches!(key, "up" | "down" | "right" | "left" | "home" | "end") {
+    if modifiers.alt {
         sequence.insert(0, 0x1b);
     }
     Some(sequence)
+}
+
+/// The arrows, Home and End, the editing keys and F1–F12, as xterm sends
+/// them and `xterm-256color`'s terminfo tells programs: with modifiers, one
+/// sequence carrying them as `modifier` (Shift 2, Alt 3, Ctrl 5, added up),
+/// so Shift+F5 is `CSI 15;2~`, Midnight Commander's copy under a new name
+/// (issue #145). Dropping them sent Ctrl+F5 as F5. `None` for other keys.
+fn encode_named_key(key: &str, modifier: u8, app_cursor: bool, kitty: bool) -> Option<Vec<u8>> {
+    let modified = modifier > 1;
+    // `CSI 1;m A`; alone `SS3 A` where `ss3`, else `CSI A`.
+    let letter = |final_byte: char, ss3: bool| {
+        if modified {
+            format!("\x1b[1;{modifier}{final_byte}")
+        } else if ss3 {
+            format!("\x1bO{final_byte}")
+        } else {
+            format!("\x1b[{final_byte}")
+        }
+    };
+    let tilde = |number: u8| {
+        if modified {
+            format!("\x1b[{number};{modifier}~")
+        } else {
+            format!("\x1b[{number}~")
+        }
+    };
+    let sequence = match key {
+        "up" => letter('A', app_cursor),
+        "down" => letter('B', app_cursor),
+        "right" => letter('C', app_cursor),
+        "left" => letter('D', app_cursor),
+        // As xterm: zsh with oh-my-zsh turns the mode on and binds only
+        // these, terminfo's khome and kend (#70).
+        "home" => letter('H', app_cursor),
+        "end" => letter('F', app_cursor),
+        "insert" => tilde(2),
+        "delete" => tilde(3),
+        "pageup" => tilde(5),
+        "pagedown" => tilde(6),
+        "f1" => letter('P', true),
+        "f2" => letter('Q', true),
+        // The kitty keyboard protocol numbers F3: its `CSI 1;m R` reads as
+        // the answer to a cursor position query.
+        "f3" if kitty && modified => tilde(13),
+        "f3" => letter('R', true),
+        "f4" => letter('S', true),
+        "f5" => tilde(15),
+        "f6" => tilde(17),
+        "f7" => tilde(18),
+        "f8" => tilde(19),
+        "f9" => tilde(20),
+        "f10" => tilde(21),
+        "f11" => tilde(23),
+        "f12" => tilde(24),
+        _ => return None,
+    };
+    Some(sequence.into_bytes())
 }
 
 /// A key as the kitty keyboard protocol tells it apart, once a program
@@ -2486,12 +2926,12 @@ mod tests {
     use gpui_kit::{Bounds, FontStyle, FontWeight, Keystroke, ScrollDelta, font, point, px, size};
 
     use super::{
-        ScrollAccumulator, ScrollTarget, encode_key, grid_point, painted_cell_text,
+        Backspace, ScrollAccumulator, ScrollTarget, encode_key, grid_point, painted_cell_text,
         preedit_caret_position, preedit_cell_layouts, terminal_font,
     };
 
     fn key(source: &str) -> Keystroke {
-        Keystroke::parse(source).unwrap()
+        crate::app::parse_keys(source).unwrap()
     }
 
     #[test]
@@ -2544,18 +2984,40 @@ mod tests {
         assert_eq!(ended_key(&character_input, &stopped), None);
     }
 
+    /// Some network devices take Ctrl+H for Backspace (issue #102); Ctrl
+    /// with it sends the other, as xterm.
+    #[test]
+    fn backspace_sends_what_the_host_says() {
+        let sent = |name: &str, backspace| encode_key(&key(name), TermMode::default(), backspace);
+        assert_eq!(sent("backspace", Backspace::Delete), Some(vec![0x7f]));
+        assert_eq!(sent("ctrl-backspace", Backspace::Delete), Some(vec![0x7f]));
+        assert_eq!(
+            sent("alt-backspace", Backspace::Delete),
+            Some(vec![0x1b, 0x7f])
+        );
+        assert_eq!(sent("backspace", Backspace::ControlH), Some(vec![0x08]));
+        assert_eq!(
+            sent("ctrl-backspace", Backspace::ControlH),
+            Some(vec![0x7f])
+        );
+        assert_eq!(
+            sent("alt-backspace", Backspace::ControlH),
+            Some(vec![0x1b, 0x08])
+        );
+    }
+
     #[test]
     fn encodes_control_and_cursor_keys() {
         assert_eq!(
-            encode_key(&key("ctrl-c"), TermMode::default()),
+            encode_key(&key("ctrl-c"), TermMode::default(), Backspace::Delete),
             Some(vec![3])
         );
         assert_eq!(
-            encode_key(&key("up"), TermMode::APP_CURSOR),
+            encode_key(&key("up"), TermMode::APP_CURSOR, Backspace::Delete),
             Some(b"\x1bOA".to_vec())
         );
         assert_eq!(
-            encode_key(&key("shift-up"), TermMode::default()),
+            encode_key(&key("shift-up"), TermMode::default(), Backspace::Delete),
             Some(b"\x1b[1;2A".to_vec())
         );
     }
@@ -2567,19 +3029,65 @@ mod tests {
             ("end", b"\x1b[F", b"\x1bOF"),
         ] {
             assert_eq!(
-                encode_key(&key(name), TermMode::default()),
+                encode_key(&key(name), TermMode::default(), Backspace::Delete),
                 Some(normal.to_vec())
             );
             assert_eq!(
-                encode_key(&key(name), TermMode::APP_CURSOR),
+                encode_key(&key(name), TermMode::APP_CURSOR, Backspace::Delete),
                 Some(application.to_vec())
             );
         }
         // With a modifier the mode makes no difference, as for the arrows.
         assert_eq!(
-            encode_key(&key("shift-home"), TermMode::APP_CURSOR),
+            encode_key(&key("shift-home"), TermMode::APP_CURSOR, Backspace::Delete),
             Some(b"\x1b[1;2H".to_vec())
         );
+    }
+
+    /// As `xterm-256color`'s terminfo has them (`infocmp -1`), which
+    /// programs such as Midnight Commander read (issue #145).
+    #[test]
+    fn function_and_editing_keys_carry_their_modifiers() {
+        for (name, sequence) in [
+            ("f1", "\x1bOP"),
+            ("f5", "\x1b[15~"),
+            ("insert", "\x1b[2~"),
+            ("shift-f1", "\x1b[1;2P"),        // kf13
+            ("shift-f3", "\x1b[1;2R"),        // kf15
+            ("shift-f4", "\x1b[1;2S"),        // kf16
+            ("shift-f5", "\x1b[15;2~"),       // kf17
+            ("shift-f6", "\x1b[17;2~"),       // kf18
+            ("ctrl-f5", "\x1b[15;5~"),        // kf29
+            ("alt-f5", "\x1b[15;3~"),         // kf53, no Esc before it
+            ("ctrl-shift-f12", "\x1b[24;6~"), // kf48
+            ("shift-insert", "\x1b[2;2~"),    // kIC
+            ("shift-delete", "\x1b[3;2~"),    // kDC
+            ("ctrl-delete", "\x1b[3;5~"),     // kDC5
+            ("shift-pageup", "\x1b[5;2~"),    // kPRV
+            ("shift-pagedown", "\x1b[6;2~"),  // kNXT
+            ("alt-up", "\x1b[1;3A"),          // kUP3
+        ] {
+            assert_eq!(
+                encode_key(&key(name), TermMode::default(), Backspace::Delete),
+                Some(sequence.as_bytes().to_vec()),
+                "{name}"
+            );
+        }
+        // The kitty protocol numbers F3, whose letter form reads as a
+        // cursor position; the rest go as they do without it.
+        let kitty = TermMode::DISAMBIGUATE_ESC_CODES;
+        for (name, sequence) in [
+            ("shift-f3", "\x1b[13;2~"),
+            ("f3", "\x1bOR"),
+            ("shift-f5", "\x1b[15;2~"),
+            ("ctrl-f1", "\x1b[1;5P"),
+        ] {
+            assert_eq!(
+                encode_key(&key(name), kitty, Backspace::Delete),
+                Some(sequence.as_bytes().to_vec()),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -2598,7 +3106,7 @@ mod tests {
             ("alt-b", "\x1b[98;3u"),
         ] {
             assert_eq!(
-                encode_key(&key(name), kitty),
+                encode_key(&key(name), kitty, Backspace::Delete),
                 Some(sequence.as_bytes().to_vec()),
                 "{name}"
             );
@@ -2613,29 +3121,36 @@ mod tests {
             ("pagedown", "\x1b[6~"),
         ] {
             assert_eq!(
-                encode_key(&key(name), kitty),
+                encode_key(&key(name), kitty, Backspace::Delete),
                 Some(sequence.as_bytes().to_vec()),
                 "{name}"
             );
         }
         // Text is typed, Shift or not.
         for name in ["a", "shift-a", "space", "shift-space"] {
-            assert_eq!(encode_key(&key(name), kitty), None, "{name}");
+            assert_eq!(
+                encode_key(&key(name), kitty, Backspace::Delete),
+                None,
+                "{name}"
+            );
         }
         // Without the protocol Shift+Enter is Enter, as everywhere.
         assert_eq!(
-            encode_key(&key("shift-enter"), TermMode::default()),
+            encode_key(&key("shift-enter"), TermMode::default(), Backspace::Delete),
             Some(b"\r".to_vec())
         );
         assert_eq!(
-            encode_key(&key("alt-enter"), TermMode::default()),
+            encode_key(&key("alt-enter"), TermMode::default(), Backspace::Delete),
             Some(b"\x1b\r".to_vec())
         );
     }
 
     #[test]
     fn leaves_platform_shortcuts_for_actions() {
-        assert_eq!(encode_key(&key("cmd-t"), TermMode::default()), None);
+        assert_eq!(
+            encode_key(&key("cmd-t"), TermMode::default(), Backspace::Delete),
+            None
+        );
     }
 
     #[test]

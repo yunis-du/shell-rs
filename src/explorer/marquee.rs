@@ -9,8 +9,10 @@ use super::{
     Selection,
     selection::{row_at, swept_rows},
 };
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{
     ActiveTheme as _,
+    menu::{ContextMenu, PopupMenu},
     table::{TableDelegate, TableState},
 };
 use gpui_kit::*;
@@ -214,12 +216,34 @@ pub(super) fn select_area<T: MarqueeList>(
         )
 }
 
+/// The list's one menu, for rows, column titles and empty space alike, on
+/// `area` around the table: the table's own menu, which nothing here fills,
+/// hands the right-click on to it (gpui-kit 0.12; issue #154). Put on last.
+///
+/// A right-click in empty space clears the selection first. The rows and
+/// titles say what was pressed as the press goes down to them, after this
+/// list hears it, so that waits until the press is handled; the menu is
+/// built after that.
+pub(super) fn list_menu<T: MarqueeList>(
+    area: Stateful<Div>,
+    cx: &mut Context<T>,
+    build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+) -> ContextMenu<Stateful<Div>> {
+    area.capture_any_mouse_down(cx.listener(|_, event: &MouseDownEvent, window, cx| {
+        if event.button == MouseButton::Right {
+            let modifiers = event.modifiers;
+            cx.defer_in(window, move |list, _, cx| press_empty(list, modifiers, cx));
+        }
+    }))
+    .context_menu(build)
+}
+
 /// A click or right-click on empty space clears the selection, as in
 /// WinSCP. A ⌘ or Shift click there leaves it alone.
 pub(super) fn press_empty<T: MarqueeList>(list: &mut T, modifiers: Modifiers, cx: &mut Context<T>) {
     list.on_list_press(cx);
     if list.list_marquee().geometry.pressed.get() != Pressed::Empty
-        || modifiers.secondary()
+        || modifiers.secondary(cx)
         || modifiers.shift
     {
         return;
@@ -249,7 +273,7 @@ fn drag_marquee<T: MarqueeList>(
     if list.list_marquee().marquee.is_none() {
         let start = geometry.press.get().unwrap_or(pointer);
         list.on_list_press(cx);
-        let base = (modifiers.secondary() || modifiers.shift).then(|| list.selection(cx));
+        let base = (modifiers.secondary(cx) || modifiers.shift).then(|| list.selection(cx));
         list.list_marquee_mut().marquee = Some(Marquee {
             anchor: point(start.x, start.y - first_row),
             pointer,

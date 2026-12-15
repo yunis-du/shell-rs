@@ -2,9 +2,11 @@ use crate::app::ExplorerDispatch as _;
 use crate::app::{ExplorerAction, ExplorerCommand};
 use crate::i18n::{t, tn};
 use crate::sftp::TransferDirection;
+use crate::shared::linked_text;
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
     table::{Column, ColumnSort, TableDelegate, TableState},
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -37,6 +39,8 @@ pub(super) struct ListingContext {
     pub geometry: Rc<ListGeometry>,
     /// What the list says while it has no rows.
     pub placeholder: ListPlaceholder,
+    /// What the server said before the login, shown below 正在连接 SFTP….
+    pub banner: Option<SharedString>,
 }
 
 /// What the list says while it has no rows, put in words as it is drawn.
@@ -83,7 +87,9 @@ pub struct FileListing {
     /// are not shown.
     rows: Vec<FileEntry>,
     show_hidden: bool,
-    sort: Option<(usize, ColumnSort)>,
+    /// The column sorted by, by its key: a column keeps its sort when a
+    /// drag of its title moves it.
+    sort: Option<(SharedString, ColumnSort)>,
     side: PaneSide,
     /// The right sidebar's narrow list: names and sizes, and rows that do
     /// not drag out (see `set_compact`).
@@ -181,9 +187,15 @@ impl FileListing {
     /// A click on a column's title sorts as one on its arrow does:
     /// descending, then ascending, then back to by name.
     fn cycle_sort(&mut self, col_ix: usize) {
-        let sort = match self.sort {
-            Some((ix, ColumnSort::Descending)) if ix == col_ix => ColumnSort::Ascending,
-            Some((ix, ColumnSort::Ascending)) if ix == col_ix => ColumnSort::Default,
+        let sorted = self.columns.get(col_ix).and_then(|column| {
+            self.sort
+                .as_ref()
+                .filter(|(key, _)| *key == column.key)
+                .map(|(_, sort)| *sort)
+        });
+        let sort = match sorted {
+            Some(ColumnSort::Descending) => ColumnSort::Ascending,
+            Some(ColumnSort::Ascending) => ColumnSort::Default,
             _ => ColumnSort::Descending,
         };
         self.set_sort(col_ix, sort);
@@ -193,9 +205,9 @@ impl FileListing {
     /// takes again on each `refresh`: otherwise the arrows would go back to
     /// unsorted with the next listing while the rows stayed sorted.
     fn set_sort(&mut self, col_ix: usize, sort: ColumnSort) {
-        self.sort = match sort {
-            ColumnSort::Default => None,
-            sort => Some((col_ix, sort)),
+        self.sort = match (sort, self.columns.get(col_ix)) {
+            (ColumnSort::Default, _) | (_, None) => None,
+            (sort, Some(column)) => Some((column.key.clone(), sort)),
         };
         for (ix, column) in self.columns.iter_mut().enumerate() {
             column.sort = Some(if ix == col_ix {
@@ -254,7 +266,7 @@ impl FileListing {
             Some(pane) => cell.on_mouse_down(MouseButton::Left, {
                 let name = name.to_string();
                 move |event, _, cx| {
-                    if !event.modifiers.secondary() && !event.modifiers.shift {
+                    if !event.modifiers.secondary(cx) && !event.modifiers.shift {
                         let _ = pane.update(cx, |pane, cx| {
                             pane.clear_menu_row(cx);
                             pane.select_pressed(&name, cx);
@@ -284,10 +296,11 @@ impl FileListing {
 
     /// A name cell's clicks: select (⌘ adds or removes, Shift extends), open
     /// on a double click, and select before the context menu so it acts on
-    /// what is highlighted.
+    /// what is highlighted. Presses are noted as they go down to the cell:
+    /// the list's menu stops a right-click before it bubbles back up.
     fn name_events(&self, cell: Stateful<Div>, name: &str) -> Stateful<Div> {
         let geometry = self.context.geometry.clone();
-        let cell = cell.on_any_mouse_down(move |_, _, _| geometry.pressed.set(Pressed::Name));
+        let cell = cell.capture_any_mouse_down(move |_, _, _| geometry.pressed.set(Pressed::Name));
         let (Some(dispatch), Some(pane)) =
             (self.context.dispatch.clone(), self.context.pane.clone())
         else {
@@ -305,7 +318,7 @@ impl FileListing {
                 let modifiers = event.modifiers();
                 let mode = if modifiers.shift {
                     ClickMode::Extend
-                } else if modifiers.secondary() {
+                } else if modifiers.secondary(cx) {
                     ClickMode::Toggle
                 } else {
                     ClickMode::Replace
@@ -320,10 +333,13 @@ impl FileListing {
                 }
             }
         })
-        .on_mouse_down(MouseButton::Right, {
+        .capture_any_mouse_down({
             let hit = (name != "..").then(|| name.to_string());
             let menu_hit = self.context.menu_hit.clone();
-            move |_, _, cx| {
+            move |event, _, cx| {
+                if event.button != MouseButton::Right {
+                    return;
+                }
                 if let Some(hit) = &hit {
                     let _ = pane.update(cx, |pane, cx| pane.select_pressed(hit, cx));
                 }
@@ -364,11 +380,8 @@ impl FileListing {
     fn apply_sort(&mut self) {
         let (key, descending) = self
             .sort
-            .and_then(|(col_ix, sort)| {
-                self.columns
-                    .get(col_ix)
-                    .map(|column| (column.key.clone(), sort == ColumnSort::Descending))
-            })
+            .as_ref()
+            .map(|(key, sort)| (key.clone(), *sort == ColumnSort::Descending))
             .unwrap_or_else(|| ("name".into(), false));
         let start = usize::from(self.rows.first().is_some_and(FileEntry::is_parent));
         self.rows[start..].sort_by(|a, b| {
@@ -424,10 +437,13 @@ impl TableDelegate for FileListing {
             .size_full()
             .when(key.as_ref() == "size", |this| this.justify_end())
             .when(key.as_ref() == "name", |this| this.px_1p5())
-            .on_mouse_down(MouseButton::Right, move |_, _, _| {
-                *menu_hit.borrow_mut() = Some(MenuHit::Column(key.clone()));
+            // Noted as the press goes down, as on names.
+            .capture_any_mouse_down(move |event, _, _| {
+                geometry.pressed.set(Pressed::Title);
+                if event.button == MouseButton::Right {
+                    *menu_hit.borrow_mut() = Some(MenuHit::Column(key.clone()));
+                }
             })
-            .on_any_mouse_down(move |_, _, _| geometry.pressed.set(Pressed::Title))
             // The table keeps the arrows in its columns, which only a
             // `refresh` gives it again.
             .on_click(cx.listener(move |table, _, _, cx| {
@@ -549,10 +565,11 @@ impl TableDelegate for FileListing {
         // this row's own style, so the row covers it with the table's own
         // (opaque) background, under the cells.
         // A hidden file, when shown, is lighter than the rest, every column
-        // of it.
+        // of it; so is one whose name cannot be read, which can only be
+        // seen.
         let row = div()
             .id(ElementId::Name(format!("file:{name}").into()))
-            .when(entry.is_hidden(), |row| {
+            .when(entry.is_hidden() || entry.is_unreadable(), |row| {
                 row.text_color(cx.theme().muted_foreground)
             })
             .child(div().absolute().inset_0().bg(cx.theme().tokens.table))
@@ -578,15 +595,38 @@ impl TableDelegate for FileListing {
         if entry.is_parent() || !entry.is_dir() {
             return row;
         }
-        // Dropping on a directory row puts the items in that directory.
+        // Dropping on a directory row puts the items in that directory, or
+        // in the one a shortcut points to.
+        let folder = entry
+            .target_path
+            .as_ref()
+            .map_or_else(|| self.child_path(&name), |target| target.to_string());
         accept_drops(
             row,
             self.side,
             context.transfer_enabled,
             dispatch,
             context.explorer,
-            self.child_path(&name),
+            folder,
         )
+    }
+
+    /// A title dragged past another puts its column there. The table moves
+    /// only what it keeps of the column, its width and arrow; the title and
+    /// the cells are drawn from these columns, which it takes again on each
+    /// `refresh`: left as they were, the widths alone would change places,
+    /// until the next listing put them back.
+    fn move_column(
+        &mut self,
+        col_ix: usize,
+        to_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) {
+        if col_ix < self.columns.len() && to_ix < self.columns.len() {
+            let column = self.columns.remove(col_ix);
+            self.columns.insert(to_ix, column);
+        }
     }
 
     fn perform_sort(
@@ -606,17 +646,45 @@ impl TableDelegate for FileListing {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let text = self.context.placeholder.text();
-        div()
-            .id("list-placeholder")
+        let banner = self
+            .context
+            .banner
+            .clone()
+            .filter(|_| self.context.placeholder == ListPlaceholder::Connecting);
+        v_flex()
             .size_full()
-            .flex()
+            .p_4()
+            .gap_3()
             .items_center()
             .justify_center()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(text.clone())
-            .test_support()
-            .aria_label(text)
+            .child(
+                div()
+                    .id("list-placeholder")
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text.clone())
+                    .test_support()
+                    .aria_label(text),
+            )
+            .children(banner.map(|banner| {
+                // A notice, or the link the login waits on: as the server
+                // wrote it, lined up as in a terminal, its links a click
+                // away. A long one scrolls.
+                div()
+                    .id("connection-banner")
+                    .test_support()
+                    .aria_label(banner.clone())
+                    .max_w(rems(42.))
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().muted)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .text_color(cx.theme().foreground)
+                    .child(linked_text("connection-banner-text", banner, cx))
+            }))
     }
 }
 

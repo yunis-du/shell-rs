@@ -10,11 +10,13 @@
 
 use std::future::Future;
 use std::mem;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::*;
 use shellrs_sync::{
-    DeviceId, DeviceInfo, JoinMode, RemoteDevice, RoundOptions, SyncError, SyncState, SyncStore,
+    ClientBuilder, DeviceId, DeviceInfo, JoinMode, RemoteDevice, RoundOptions, StoreError,
+    SyncError, SyncState, SyncStore,
 };
 use zeroize::Zeroizing;
 
@@ -23,6 +25,7 @@ use super::{
     worker,
 };
 use crate::host::{HostData, HostStore};
+use crate::network::AppProxy;
 use crate::secrets::{SecretStore, SharedSecretStore};
 
 /// After an edit, how long the user may go on editing before a round runs.
@@ -33,17 +36,22 @@ const ACTIVATION_GAP: Duration = Duration::from_secs(60);
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 const QUIT_POLL: Duration = Duration::from_millis(50);
 
-/// The real services: the storage asked for as this version of ShellRS,
-/// and this computer by its name.
-pub fn system_services() -> SyncServices {
+/// The real services: the storage asked for as this version of ShellRS
+/// through `proxy`, and this computer by its name.
+pub fn system_services(proxy: AppProxy) -> SyncServices {
     let version = crate::update::build_info::VERSION;
-    SyncServices::system(
+    SyncServices::with_client(
         &format!("ShellRS/{version}"),
         DeviceInfo {
             name: crate::app::computer_name().unwrap_or_else(|| "ShellRS".into()),
             platform: std::env::consts::OS.into(),
             app_version: version.into(),
         },
+        Arc::new(move || {
+            proxy
+                .blocking(ClientBuilder::new())
+                .map_err(StoreError::Unavailable)
+        }),
     )
 }
 
@@ -414,6 +422,58 @@ impl SyncService {
             this.update(cx, |this, cx| this.joined(location, fresh, cx))
                 .ok();
             Ok(())
+        })
+    }
+
+    /// The setup code of this sync: the place and the login the keychain
+    /// keeps, sealed for whoever knows the sync password, for another
+    /// device to join with. It reads the place once; beside a round as
+    /// well. A folder has none, its path being this computer's.
+    pub fn setup_code(&mut self, cx: &mut Context<Self>) -> Task<Result<String, JobError>> {
+        let Some(services) = self.services.clone().filter(|_| self.available(cx)) else {
+            return Task::ready(Err(JobError::Unavailable));
+        };
+        let Some(location) = self.location.clone().filter(SyncLocation::signs_in) else {
+            return Task::ready(Err(JobError::NoLogin));
+        };
+        let secrets = self.secrets(cx);
+        cx.background_executor().spawn(async move {
+            let remote = worker::open(&services, &location, None, &*secrets)?;
+            worker::setup_code(&*remote, &*secrets, &location)
+        })
+    }
+
+    /// Join the sync a setup code is of, with its sync password: the place
+    /// and the login come out of the code, and the login is kept in the
+    /// keychain once joined. A password that opens the code but not the
+    /// sync there is the code's to tell of: the password changed since.
+    pub fn join_with_setup_code(
+        &mut self,
+        code: String,
+        password: Zeroizing<String>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), JobError>> {
+        if self.services.is_none() || !self.available(cx) {
+            return Task::ready(Err(JobError::Unavailable));
+        }
+        // Deriving the key takes about a second.
+        let typed = password.clone();
+        let opened = cx
+            .background_executor()
+            .spawn(async move { worker::open_setup_code(&code, &typed) });
+        cx.spawn(async move |this, cx| {
+            let (location, login) = opened.await?;
+            let joined = this
+                .update(cx, |this, cx| {
+                    this.join(location, Some(login), password, true, cx)
+                })
+                .map_err(|_| JobError::Unavailable)?;
+            match joined.await {
+                Err(JobError::Sync(SyncError::WrongPassword)) => {
+                    Err(SyncError::SetupCodeWrongPassword.into())
+                }
+                joined => joined,
+            }
         })
     }
 

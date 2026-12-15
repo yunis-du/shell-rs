@@ -116,6 +116,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.active_tab == Some(tab) {
+            self.sync_host_panel(cx);
             return;
         }
         let open = match tab {
@@ -124,6 +125,7 @@ impl Workspace {
             CenterTab::Editor(id) => self.editors.contains_key(&id),
             CenterTab::LocalTerminal(id) => self.local_terminals.contains_key(&id),
             CenterTab::Settings => true,
+            CenterTab::Status => self.status_tab.is_some(),
         };
         if !open {
             return;
@@ -149,6 +151,7 @@ impl Workspace {
                         .is_some_and(|focus| focus.contains_focused(window, cx))
                 })
                 .or_else(|| visible.first().copied());
+            self.sync_host_panel(cx);
         }
         self.sync_tool_sidebar(window, cx);
     }

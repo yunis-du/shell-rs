@@ -31,6 +31,7 @@ mod round_tests;
 mod secret;
 #[cfg(test)]
 mod secret_tests;
+mod setup_code;
 #[cfg(test)]
 mod simulation;
 mod snapshot;
@@ -43,13 +44,16 @@ mod wire;
 
 pub use clock::{Stamp, Version};
 pub use env::{Env, FixedEnv, SystemEnv};
-pub use error::{StoreError, SyncError, Warning};
+pub use error::{CertificateProblem, StoreError, SyncError, Warning};
 pub use id::{DeviceId, Kind, RecordKey};
+/// What [`WebDavStore::with_client`] and [`S3Store::with_client`] take.
+pub use reqwest::blocking::ClientBuilder;
 pub use round::{
     Change, JoinMode, LocalRecord, LocalSnapshot, Pulled, Pushed, RemoteDevice, RoundOptions,
     RoundReport, Unchanged, pull, push,
 };
 pub use secret::{EndpointSecret, Secret, endpoint_secret_id};
+pub use setup_code::{check_setup_code, is_setup_code, open_setup_code, seal_setup_code};
 pub use snapshot::DeviceInfo;
 pub use state::SyncState;
 pub use store::{
@@ -61,9 +65,11 @@ pub use vault::{
     unlock_vault, vault_status,
 };
 pub use wire::{
-    Auth, BookmarkData, Capabilities, CredentialData, CredentialKind, Endpoint, ForwardData,
-    ForwardKind, GroupData, HostData, Protocol, ProxyData, ProxyKind, RecordData, Route,
-    SnippetCategoryData, SnippetData, SnippetScope, TelnetData, bookmark_id,
+    AI_CONTEXT_WINDOW, AiProtocol, AiProviderData, Auth, Backspace, BookmarkData, Capabilities,
+    Charset, CredentialData, CredentialKind, Endpoint, ForwardData, ForwardKind, GroupData,
+    HostData, LoginRuleData, Protocol, ProxyData, ProxyKind, RecordData, Route,
+    SnippetCategoryData, SnippetData, SnippetScope, TelnetData, TotpData, bookmark_id,
+    is_history_file, is_rule_id, login_rule_secret_id, login_rule_secret_owner,
 };
 
 /// The snapshot format this version writes and reads.

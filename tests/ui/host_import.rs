@@ -1,9 +1,14 @@
-//! 导入主机: the hosts `~/.ssh/config` and `~/.ssh/known_hosts` name,
-//! previewed in the import dialog and added to the store.
+//! 导入主机: the hosts `~/.ssh/config` and `~/.ssh/known_hosts` name, and
+//! other clients keep, previewed in the import dialog and added to the
+//! store; and 导出为 SSH 配置, which writes them back out.
 
 use std::path::{Path, PathBuf};
 
-use shellrs::app::{ImportKnownHosts, ImportSshConfig};
+use shellrs::app::{
+    ExportGroupSshConfig, ExportSshConfig, ImportElecterm, ImportKnownHosts, ImportSshConfig,
+    ImportTabby,
+};
+use shellrs::host::{Protocol, ProtocolKind, TelnetSettings};
 
 use crate::support::*;
 
@@ -346,4 +351,288 @@ async fn without_a_file_or_a_selection_nothing_can_be_imported(cx: &mut TestAppC
         assert_eq!(window.find(("import-select", 1usize)).checked(), Some(true));
         assert!(enabled(&window.find("commit")));
     });
+}
+
+/// Where the system keeps programs' settings under `home`, as ShellRS
+/// looks for Tabby's there.
+fn config_dir(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library").join("Application Support")
+    } else if cfg!(windows) {
+        home.join("AppData").join("Roaming")
+    } else {
+        home.join(".config")
+    }
+}
+
+/// Another client's hosts come in their groups, a Telnet one as Telnet: a
+/// Tabby config read from where Tabby keeps it.
+#[gpui_kit::test]
+async fn tabby_profiles_come_in_their_groups_and_telnet_as_telnet(cx: &mut TestAppContext) {
+    let home = ssh_home(&[]);
+    let tabby = config_dir(home.path()).join("tabby");
+    std::fs::create_dir_all(&tabby).unwrap();
+    std::fs::write(
+        tabby.join("config.yaml"),
+        "\
+version: 3
+profiles:
+  - type: ssh
+    name: web-01
+    group: g-prod
+    options:
+      host: 10.0.1.1
+      user: deploy
+  - type: telnet
+    name: core-switch
+    group: g-prod
+    options:
+      host: 192.168.1.1
+  - type: local
+    name: zsh
+groups:
+  - id: g-prod
+    name: 生产
+",
+    )
+    .unwrap();
+    let (handle, workspace) = open_workspace_with_store(cx, HostStore::empty());
+    open_import(
+        cx,
+        handle,
+        &workspace,
+        &ssh_dir(&home),
+        Box::new(ImportTabby),
+    )
+    .await;
+
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(window.find(("import-group", 0usize)).value(), Some("生产"));
+        assert_eq!(window.find(("import-group", 1usize)).value(), Some("生产"));
+        assert_eq!(
+            window.find(("import-address", 1usize)).label(),
+            Some("192.168.1.1 Telnet")
+        );
+        assert_eq!(window.find(("import-auth", 1usize)).label(), Some("无密码"));
+        assert_eq!(
+            window.find("import-counts").label(),
+            Some("共 2 台 · 已选 2 台")
+        );
+    });
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    wait_for_dialog_to_close(cx, handle).await;
+
+    cx.update(|cx| {
+        let store = workspace.read(cx).store().read(cx);
+        let hosts: Vec<(String, ProtocolKind, String, String)> = store
+            .hosts()
+            .iter()
+            .map(|host| {
+                (
+                    host.name.to_string(),
+                    host.protocol.kind(),
+                    host.user.to_string(),
+                    host.group
+                        .map(|group| store.group_path(group))
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            hosts,
+            [
+                (
+                    "web-01".into(),
+                    ProtocolKind::Ssh,
+                    "deploy".into(),
+                    "生产".into()
+                ),
+                (
+                    "core-switch".into(),
+                    ProtocolKind::Telnet,
+                    "".into(),
+                    "生产".into()
+                ),
+            ]
+        );
+        assert_eq!(store.groups().len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+async fn electerm_bookmarks_are_added_with_their_groups(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let documents = home.path().join("Documents");
+    std::fs::create_dir(&documents).unwrap();
+    std::fs::write(
+        documents.join("electerm-all-data.json"),
+        r#"{
+            "bookmarks": [
+                {"id":"web","title":"web-01","host":"10.0.1.1","port":2222,"username":"deploy","type":"ssh"},
+                {"id":"switch","title":"","host":"10.0.1.2","type":"telnet"},
+                {"id":"remote","title":"remote","host":"10.0.1.3","type":"rdp"}
+            ],
+            "bookmarkGroups": [
+                {"id":"outer","title":"生产","bookmarkIds":["switch"],"bookmarkGroupIds":["inner"]},
+                {"id":"inner","title":"华东","bookmarkIds":["web"],"bookmarkGroupIds":[]}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let (handle, workspace) = open_workspace_with_store(cx, HostStore::empty());
+    open_import(
+        cx,
+        handle,
+        &workspace,
+        &ssh_dir(&home),
+        Box::new(ImportElecterm),
+    )
+    .await;
+
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(
+            window.find(("import-group", 0usize)).value(),
+            Some("生产/华东")
+        );
+        assert_eq!(window.find(("import-group", 1usize)).value(), Some("生产"));
+        assert_eq!(
+            window.find(("import-address", 1usize)).label(),
+            Some("10.0.1.2 Telnet")
+        );
+        assert_eq!(
+            window.find("import-counts").label(),
+            Some("共 2 台 · 已选 2 台")
+        );
+    });
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    wait_for_dialog_to_close(cx, handle).await;
+
+    cx.update(|cx| {
+        let store = workspace.read(cx).store().read(cx);
+        let hosts: Vec<(String, ProtocolKind, String, String)> = store
+            .hosts()
+            .iter()
+            .map(|host| {
+                (
+                    host.name.to_string(),
+                    host.protocol.kind(),
+                    host.user.to_string(),
+                    host.group
+                        .map(|group| store.group_path(group))
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            hosts,
+            [
+                (
+                    "web-01".into(),
+                    ProtocolKind::Ssh,
+                    "deploy".into(),
+                    "生产 / 华东".into()
+                ),
+                (
+                    "10.0.1.2".into(),
+                    ProtocolKind::Telnet,
+                    "".into(),
+                    "生产".into()
+                ),
+            ]
+        );
+        assert_eq!(store.groups().len(), 2);
+    });
+}
+
+/// The saved SSH hosts go into an OpenSSH config file where the save panel
+/// says, Downloads at first, with their groups as comments; a Telnet host
+/// cannot be one and is left out. A group's export takes the groups in it.
+#[gpui_kit::test]
+async fn ssh_hosts_are_exported_as_an_ssh_config(cx: &mut TestAppContext) {
+    let mut store = HostStore::empty();
+    let production = store.insert_group_unnotified(GroupDraft::new("生产", None));
+    let mut web = HostDraft::new(
+        "web 01",
+        "10.0.1.1",
+        2222,
+        "deploy",
+        AuthKind::NoPassword,
+        None,
+    );
+    web.group = Some(production);
+    store.insert_unnotified(web);
+    store.insert_unnotified(HostDraft::new(
+        "dev",
+        "10.0.9.1",
+        22,
+        "root",
+        AuthKind::NoPassword,
+        None,
+    ));
+    let mut telnet = HostDraft::new("sw", "10.0.2.1", 23, "", AuthKind::NoPassword, None);
+    telnet.protocol = Protocol::Telnet(TelnetSettings::default());
+    store.insert_unnotified(telnet);
+    let (handle, _workspace) = open_workspace_with_store(cx, store);
+    let folder = tempfile::tempdir().unwrap();
+
+    let path = folder.path().join("shellrs-hosts.conf");
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(ExportSshConfig), cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|offered| {
+        assert_eq!(offered, Path::new("/local/tester/Downloads"));
+        Some(path.clone())
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| path.exists())
+        .await;
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("# ShellRS 导出的 SSH 配置，"), "{text}");
+    assert!(
+        text.contains("\nHost web-01\n  # ShellRS group: 生产\n  HostName 10.0.1.1\n  Port 2222\n  User deploy\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nHost dev\n  HostName 10.0.9.1\n  User root\n"),
+        "{text}"
+    );
+    assert!(!text.contains("10.0.2.1"), "{text}");
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(window.notifications(cx).len(), 1);
+    })
+    .unwrap();
+
+    // A group's: only what is in it.
+    let group_path = folder.path().join("shellrs-生产.conf");
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(ExportGroupSshConfig(production)), cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|_| Some(group_path.clone()));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        group_path.exists()
+    })
+    .await;
+    let text = std::fs::read_to_string(&group_path).unwrap();
+    assert!(text.contains("Host web-01"), "{text}");
+    assert!(!text.contains("Host dev"), "{text}");
+}
+
+/// With nothing an SSH config can hold, no file is asked for.
+#[gpui_kit::test]
+async fn without_ssh_hosts_nothing_is_exported(cx: &mut TestAppContext) {
+    let mut store = HostStore::empty();
+    let mut telnet = HostDraft::new("sw", "10.0.2.1", 23, "", AuthKind::NoPassword, None);
+    telnet.protocol = Protocol::Telnet(TelnetSettings::default());
+    store.insert_unnotified(telnet);
+    let (handle, _) = open_workspace_with_store(cx, store);
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(ExportSshConfig), cx)
+    });
+    cx.run_until_parked();
+    assert!(!cx.did_prompt_for_new_path());
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(window.notifications(cx).len(), 1);
+    })
+    .unwrap();
 }

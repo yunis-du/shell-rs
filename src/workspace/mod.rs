@@ -4,25 +4,35 @@
 
 mod app_lock;
 mod app_shell;
+mod assistant;
 mod cli_changes;
+mod closing;
 mod compose;
 mod compose_history;
 mod compose_pane;
 mod credentials;
 mod dock_skin;
 mod editors;
+mod exports;
+mod file_terminals;
 mod follow;
 mod forwards;
 mod front;
 mod imports;
+mod legacy;
 mod links;
+mod network;
 mod notices;
 mod projects;
-mod quit;
+mod promotions;
+mod quitting;
 mod recent_hosts;
+mod recording;
+mod several_hosts;
 mod sidebar;
 mod sidebar_widths;
 mod snippets;
+mod status;
 mod status_bar;
 mod sync;
 mod tabs;
@@ -38,7 +48,9 @@ mod workspace_view;
 mod zmodem;
 
 pub use links::open_link_once_open;
-pub use window_state::WindowState;
+pub use network::NetworkServices;
+pub use tool_sidebar::ToolTerminal;
+pub use window_state::{WindowState, keep_window_place};
 pub use workspace_view::{Workspace, notify_once_open, window_options};
 
 pub use app_shell::{AppShell, StartupFailure};

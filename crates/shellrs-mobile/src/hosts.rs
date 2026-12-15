@@ -24,8 +24,9 @@ pub struct Host {
     /// The host name or IP address it is reached at.
     pub address: String,
     pub port: u16,
-    /// The user it logs in as: a credential's, for a host using one. A
-    /// Telnet host's may be empty.
+    /// The user it logs in as: a credential's, for a host using one,
+    /// unless the desktop has it log in as another with it. A Telnet
+    /// host's may be empty.
     pub user: String,
     pub auth: HostAuth,
     pub route: HostRoute,
@@ -79,6 +80,11 @@ pub enum HostRoute {
     Proxy {
         proxy: HostProxy,
     },
+    /// Through an external command whose stdin and stdout carry the stream
+    /// (OpenSSH's `ProxyCommand`).
+    ProxyCommand {
+        command: String,
+    },
 }
 
 /// An HTTP or SOCKS5 proxy. One with a user has its password saved, as
@@ -116,7 +122,8 @@ pub struct HostDraft {
     pub address: String,
     pub port: u16,
     /// Empty is `root`, except for a Telnet host. A host using a
-    /// credential takes the credential's.
+    /// credential takes the credential's, or keeps the other user the
+    /// desktop has it log in as when this is that one.
     pub user: String,
     pub auth: HostAuth,
     pub route: HostRoute,
@@ -299,6 +306,10 @@ pub enum HostProblem {
     ProxyAddress,
     /// Its proxy's port is 0.
     ProxyPort,
+    /// Its proxy command is empty.
+    ProxyCommand,
+    /// It has a proxy command but is no SSH host.
+    ProxyCommandNeedsSsh,
 }
 
 /// What is wrong with a credential as typed.
@@ -354,6 +365,8 @@ impl From<hosts::HostDraftError> for HostProblem {
             hosts::HostDraftError::DeletedJumpHost => Self::DeletedJumpHost,
             hosts::HostDraftError::ProxyAddress => Self::ProxyAddress,
             hosts::HostDraftError::ProxyPort => Self::ProxyPort,
+            hosts::HostDraftError::ProxyCommand => Self::ProxyCommand,
+            hosts::HostDraftError::ProxyCommandNeedsSsh => Self::ProxyCommandNeedsSsh,
         }
     }
 }
@@ -401,6 +414,9 @@ impl Host {
                         user: proxy.user.as_ref().map(ToString::to_string),
                     },
                 },
+                hosts::Route::ProxyCommand(proxy) => HostRoute::ProxyCommand {
+                    command: proxy.command.to_string(),
+                },
             },
             group: host.group.map(|id| id.0),
             notes: host.notes.to_string(),
@@ -447,6 +463,9 @@ impl HostDraft {
                 hosts::ProxySettings::new(proxy.kind.into(), proxy.host, proxy.port)
                     .with_user(proxy.user.unwrap_or_default()),
             ),
+            HostRoute::ProxyCommand { command } => {
+                hosts::Route::ProxyCommand(hosts::ProxyCommandSettings::new(command))
+            }
         };
         draft.with_route(route).with_notes(self.notes)
     }

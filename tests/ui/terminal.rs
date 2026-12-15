@@ -1,9 +1,15 @@
 //! Terminals: local terminals, keys and input, selection, find, clearing,
 //! the font and the size, links, the mouse for programs and their copies.
 
+use std::path::PathBuf;
+
 use crate::support::*;
-use shellrs::app::{CopyTerminal, DuplicateTerminal, SelectAllTerminal, Shortcut};
-use shellrs::terminal::RightClick;
+use gpui_kit::test::ClickOptions;
+use shellrs::app::{
+    CenterTab, CopyTerminal, DuplicateTerminal, PasteTerminal, RecordTerminal,
+    RestartLocalTerminal, SelectAllTerminal, Shortcut, ShowConnectionLog, StopRecordingTerminal,
+};
+use shellrs::terminal::ClickAction;
 
 fn open_workspace_with_factory(
     cx: &mut TestAppContext,
@@ -241,7 +247,7 @@ async fn tab_keys_are_sent_to_the_focused_terminal(cx: &mut TestAppContext) {
 async fn ctrl_with_a_letter_is_the_shells_in_a_terminal(cx: &mut TestAppContext) {
     let factory = Arc::new(FakeTerminalFactory::default());
     let (handle, workspace) = open_workspace_with_factory(cx, factory.clone());
-    // 新建本地终端 as on Windows and Linux.
+    // 新建本地终端 on Ctrl+T, its key on Windows and Linux before issue #163.
     cx.update(|cx| {
         let settings = workspace.read(cx).settings().clone();
         settings.update(cx, |store, cx| {
@@ -308,6 +314,294 @@ async fn ctrl_with_a_letter_is_the_shells_in_a_terminal(cx: &mut TestAppContext)
     }));
 }
 
+/// 新建本地终端's own key opens another from a terminal (issue #163): ⌘T,
+/// and Ctrl+Shift+T elsewhere, as Windows Terminal's new tab.
+#[gpui_kit::test]
+async fn a_local_terminal_opens_another_with_the_default_key(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, workspace) = open_running_local_terminal(cx, factory.clone()).await;
+    let keys = Shortcut::find("new-local-terminal").unwrap().default_keys();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(("local-terminal", 1_u64)).focused(), Some(true));
+        window.press(keys, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update(|cx| {
+        workspace
+            .read(cx)
+            .local_terminal(LocalTerminalId(2))
+            .is_some()
+    }));
+    assert_eq!(factory.written_text(), "", "nothing reached the shell");
+}
+
+/// 快速连接's key opens it from a terminal too: ⌘P, and Ctrl+Shift+P
+/// elsewhere, as Windows Terminal's palette.
+#[gpui_kit::test]
+async fn quick_connect_opens_from_a_terminal_with_its_default_key(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, _) = open_running_local_terminal(cx, factory.clone()).await;
+    let keys = Shortcut::find("quick-connect").unwrap().default_keys();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(("local-terminal", 1_u64)).focused(), Some(true));
+        assert!(window.try_find("quick-connect").is_none());
+        window.press(keys, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("quick-connect").visible());
+    })
+    .unwrap();
+    assert_eq!(factory.written_text(), "", "nothing reached the shell");
+}
+
+/// Midnight Commander's keys reach it (issue #145): Shift+F5 with its Shift,
+/// and F3 (查看), which the find keys take only while the find bar is
+/// open. Shift+Insert pastes, except on a Mac, whose keyboard has no
+/// Insert.
+#[gpui_kit::test]
+async fn function_keys_reach_the_program_unless_find_or_paste_take_them(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, workspace) = open_running_local_terminal(cx, factory.clone()).await;
+    // 查找下一个 as on Windows and Linux.
+    cx.update(|cx| {
+        let settings = workspace.read(cx).settings().clone();
+        settings.update(cx, |store, cx| {
+            store.update(
+                |settings| {
+                    settings
+                        .shortcuts
+                        .set(Shortcut::find("terminal-find-next").unwrap(), "f3".into())
+                },
+                cx,
+            )
+        });
+        cx.write_to_clipboard(ClipboardItem::new_string("pasted".into()));
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(("local-terminal", 1_u64)).focused(), Some(true));
+        window.press("shift-f5", cx);
+        window.press("f3", cx);
+        window.press("shift-insert", cx);
+    })
+    .unwrap();
+    let insert = if cfg!(target_os = "macos") {
+        "\x1b[2;2~"
+    } else {
+        "pasted"
+    };
+    let sent = format!("\x1b[15;2~\x1bOR{insert}");
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory.written_text() == sent
+    })
+    .await;
+
+    // With the bar open F3 finds, and the program gets nothing.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(FindInTerminal), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("terminal-find").focused(), Some(true));
+        window.press("f3", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(factory.written_text(), sent);
+}
+
+/// A paste briefly shows how many characters went in the status bar, so a
+/// password pasted into a prompt that doesn't echo (such as sudo) has
+/// feedback. Only the count shows, never the pasted text, and it fades.
+#[gpui_kit::test]
+async fn a_paste_shows_its_character_count_briefly(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::printing("\x1b[?2004h$ "));
+    let (handle, workspace) = open_running_local_terminal(cx, factory.clone()).await;
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        local_screen(&workspace, cx).contains('$')
+    })
+    .await;
+    cx.update(|cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("secret123".into()));
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(("local-terminal", 1_u64)).focused(), Some(true));
+        window.dispatch_action(Box::new(PasteTerminal), cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory.written_text() == "\x1b[200~secret123\x1b[201~"
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // The status bar shows only the count, never the pasted text itself.
+        assert_eq!(window.find("status-note").label(), Some("已粘贴 9 个字符"));
+    })
+    .unwrap();
+    // The count fades after a few seconds.
+    cx.wait_for(handle.into(), Duration::from_secs(6), |window, _| {
+        window.try_find("status-note").is_none()
+    })
+    .await;
+}
+
+/// Files dropped on a local terminal paste their paths, as Terminal.app
+/// does (issue #181): each one word to the shell, with a space after each,
+/// as a paste, from which Claude Code reads an image. The terminal takes
+/// the focus, so typing goes on there.
+#[gpui_kit::test]
+async fn files_dropped_on_a_local_terminal_paste_their_paths(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::printing("\x1b[?2004h$ "));
+    let (handle, workspace) = open_running_local_terminal(cx, factory.clone()).await;
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        local_screen(&workspace, cx).contains('$')
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("host-search", cx);
+        assert_ne!(window.find(("local-terminal", 1_u64)).focused(), Some(true));
+        let position = window.find(("local-terminal", 1_u64)).bounds().center();
+        let paths = gpui_kit::ExternalPaths(
+            vec![
+                PathBuf::from("/Users/me/截图 1.png"),
+                PathBuf::from("/tmp/notes.txt"),
+            ]
+            .into(),
+        );
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Entered { position, paths }.to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Submit { position }.to_platform_input(),
+            cx,
+        );
+    })
+    .unwrap();
+    let typed = if cfg!(windows) {
+        r#""/Users/me/截图 1.png" /tmp/notes.txt "#
+    } else {
+        r"/Users/me/截图\ 1.png /tmp/notes.txt "
+    };
+    let pasted = format!("\x1b[200~{typed}\x1b[201~");
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory.written_text() == pasted
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(("local-terminal", 1_u64)).focused(), Some(true));
+    })
+    .unwrap();
+}
+
+/// With only an image on the clipboard, 粘贴 presses Ctrl+V for the program
+/// (issue #181): Claude Code and Codex read the image from the clipboard
+/// themselves. Text still pastes as text.
+#[gpui_kit::test]
+async fn pasting_an_image_presses_ctrl_v_for_the_program(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, _) = open_running_local_terminal(cx, factory.clone()).await;
+    let keys = Shortcut::find("terminal-paste").unwrap().default_keys();
+    let paste = |cx: &mut TestAppContext, item: ClipboardItem| {
+        cx.write_to_clipboard(item);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press(keys, cx);
+        })
+        .unwrap();
+    };
+    let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, b"\x89PNG".to_vec());
+    paste(cx, ClipboardItem::new_image(&image));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory.written_text() == "\x16"
+    })
+    .await;
+    paste(cx, ClipboardItem::new_string("ls".into()));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory.written_text() == "\x16ls"
+    })
+    .await;
+}
+
+/// Outside macOS Ctrl+Insert copies what is selected and keeps the
+/// selection, as in Xshell and Windows Terminal: selection tools, as
+/// Feishu's, press it to read the selection (issue #158). With nothing
+/// selected, and on a Mac, it goes to the program.
+#[gpui_kit::test]
+async fn ctrl_insert_copies_the_selection_or_reaches_the_program(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, workspace) = open_running_local_terminal(cx, factory.clone()).await;
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        local_screen(&workspace, cx).contains("会议纪要")
+    })
+    .await;
+    let clipboard = |cx: &mut TestAppContext| {
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+    };
+    let press = |cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(("local-terminal", 1_u64)).focused(), Some(true));
+            window.press("ctrl-insert", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let ctrl_insert = "\x1b[2;5~";
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("原剪贴板".into())));
+
+    press(cx);
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory.written_text() == ctrl_insert
+    })
+    .await;
+    assert_eq!(clipboard(cx).as_deref(), Some("原剪贴板"));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(SelectAllTerminal), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    press(cx);
+    if cfg!(target_os = "macos") {
+        cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+            factory.written_text() == ctrl_insert.repeat(2)
+        })
+        .await;
+        assert_eq!(clipboard(cx).as_deref(), Some("原剪贴板"));
+        return;
+    }
+    assert_eq!(
+        clipboard(cx).as_deref(),
+        Some("run:1$ alpha.txt 会议纪要.md")
+    );
+    assert_eq!(factory.written_text(), ctrl_insert);
+    // Still selected: 复制 copies it again.
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("原剪贴板".into())));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(CopyTerminal), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        clipboard(cx).as_deref(),
+        Some("run:1$ alpha.txt 会议纪要.md")
+    );
+}
+
 #[gpui_kit::test]
 async fn local_terminals_run_the_shell_the_settings_name(cx: &mut TestAppContext) {
     let local = fake_local_terminals();
@@ -356,9 +650,8 @@ async fn local_terminals_run_the_shell_the_settings_name(cx: &mut TestAppContext
     in_frame(cx, handle, |window, cx| {
         window.click(("local-terminal-tab", 1_u64), cx)
     });
-    in_frame(cx, handle, |window, cx| {
-        window.click(("restart-local-terminal-toolbar", 1_u64), cx)
-    });
+    // 重新启动, from the tab's menu.
+    dispatch_from_workspace(cx, handle, RestartLocalTerminal(LocalTerminalId(1)));
     in_frame(cx, handle, |window, cx| {
         window.click("new-local-terminal", cx)
     });
@@ -495,6 +788,81 @@ async fn local_terminal_start_failure_is_kept_with_a_chinese_error(cx: &mut Test
     });
 }
 
+/// Issue #212: what the server says before the login shows in the
+/// terminal, and 连接日志 tells each connection's steps, the next one's
+/// below.
+#[gpui_kit::test]
+async fn a_remote_terminal_shows_the_banner_and_logs_its_connections(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory {
+        behavior: FakeBehavior::Banner("# To authenticate, visit: https://login.tailscale.com/a/1"),
+        ..Default::default()
+    });
+    let (handle, workspace) =
+        open_workspace_with_remote_factory(cx, HostStore::seed(), factory.clone());
+    let id = RemoteTerminalId(INITIAL_WEB_TERMINAL);
+    let screen = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let panel = workspace.read(cx).remote_terminal(id).unwrap().clone();
+            panel.read(cx).terminal().read(cx).screen_text(cx)
+        })
+    };
+    // The tab hears of the shell on a timer, after the screen shows it.
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        matches!(
+            remote_lifecycle(&workspace, id, cx),
+            TerminalLifecycle::Running
+        )
+    })
+    .await;
+    let shown = screen(cx);
+    assert!(
+        shown.starts_with("# To authenticate, visit: https://login.tailscale.com/a/1\n"),
+        "{shown}"
+    );
+
+    dispatch_from_workspace(cx, handle, ShowConnectionLog(CenterTab::Terminal(id)));
+    let log = |cx: &mut TestAppContext| -> Vec<String> {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let text = window.find("connection-log").label().unwrap().to_owned();
+            // Without the time each line starts with.
+            text.lines()
+                .map(|line| line.get(14..).unwrap_or("").to_owned())
+                .collect()
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        log(cx),
+        [
+            "开始连接",
+            "正在连接 10.0.1.11:22",
+            "服务器的横幅消息：",
+            "    # To authenticate, visit: https://login.tailscale.com/a/1",
+            "登录成功",
+            "终端已打开",
+        ]
+    );
+    // It follows the tab: connected again, the dialog shows it below.
+    cx.update(|cx| {
+        workspace.update(cx, |workspace, cx| {
+            let panel = workspace.remote_terminal(id).unwrap().clone();
+            panel.update(cx, |panel, cx| panel.disconnect(cx));
+        })
+    });
+    dispatch_from_workspace(cx, handle, ReconnectTerminal(id));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window
+            .find("connection-log")
+            .label()
+            .is_some_and(|text| text.matches("终端已打开").count() == 2)
+    })
+    .await;
+    let lines = log(cx);
+    assert_eq!(lines[6..9], ["已断开连接", "", "重新连接"], "{lines:?}");
+}
+
 #[gpui_kit::test]
 async fn terminal_selection_copies_only_on_command_and_finishes_outside_view(
     cx: &mut TestAppContext,
@@ -623,7 +991,7 @@ async fn copy_on_select_puts_what_the_mouse_selects_on_the_clipboard(cx: &mut Te
     })
     .await;
 
-    // 终端交互 is the second group of 终端: 选中复制 is off.
+    // 终端交互 is the second group of 终端: 选中复制, off, then 右键行为 and 中键行为.
     in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
     in_frame(cx, handle, |window, cx| {
         window.within("settings").click("0-1", cx)
@@ -632,7 +1000,14 @@ async fn copy_on_select_puts_what_the_mouse_selects_on_the_clipboard(cx: &mut Te
         let mut settings = window.within("settings");
         let mut group = settings.within("group-1");
         assert_eq!(group.within("item-0").find("check").checked(), Some(false));
-        assert_eq!(group.within("item-2").find("btn").label(), Some("显示菜单"));
+        assert_eq!(
+            dropdown_value(group.within("item-2").find("btn").label()).as_deref(),
+            Some("显示菜单")
+        );
+        assert_eq!(
+            dropdown_value(group.within("item-3").find("btn").label()).as_deref(),
+            Some("无动作")
+        );
         group.within("item-0").click("check", cx);
     });
     cx.update(|cx| {
@@ -659,12 +1034,46 @@ async fn copy_on_select_puts_what_the_mouse_selects_on_the_clipboard(cx: &mut Te
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("原剪贴板".into())
         );
+        // Nothing copied, nothing told.
+        assert!(window.try_find("status-note").is_none());
         window.drag(from, to, cx);
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("run:1$ alpha.txt 会议纪要.md".into())
         );
     });
+    // Selecting is copying, and the status bar tells so.
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(window.find("status-note").label(), Some("已复制 24 个字符"));
+    });
+}
+
+/// Copying from a terminal briefly tells in the status bar how many
+/// characters went to the clipboard, as a paste does; line breaks don't
+/// count. Selecting alone copies nothing and tells nothing.
+#[gpui_kit::test]
+async fn a_copy_shows_its_character_count_briefly(cx: &mut TestAppContext) {
+    let (handle, _, _) = terminal_printing(cx, "第 1 行\r\n", "第 1 行").await;
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(SelectAllTerminal), cx)
+    });
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("status-note").is_none())
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(CopyTerminal), cx)
+    });
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("run:1$ alpha.txt 会议纪要.md\n第 1 行".into())
+    );
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(window.find("status-note").label(), Some("已复制 29 个字符"));
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(6), |window, _| {
+        window.try_find("status-note").is_none()
+    })
+    .await;
 }
 
 #[gpui_kit::test]
@@ -740,7 +1149,8 @@ async fn terminal_encoding_selection_applies_to_input_after_restart(cx: &mut Tes
     in_frame(cx, handle, |window, cx| {
         let position = window.find("terminal-font-preview").bounds().center();
         window.dispatch_event(
-            gpui_kit::ScrollWheelEvent {
+            gpui_kit::ScrollEvent {
+                source: gpui_kit::ScrollSource::Pointer,
                 position,
                 delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-520.))),
                 modifiers: gpui_kit::Modifiers::none(),
@@ -753,8 +1163,11 @@ async fn terminal_encoding_selection_applies_to_input_after_restart(cx: &mut Tes
     in_frame(cx, handle, |window, cx| {
         let mut settings = window.within("settings");
         let mut group = settings.within("group-1");
-        let mut encoding = group.within("item-5");
-        assert_eq!(encoding.find("btn").label(), Some("Unicode (UTF-8)"));
+        let mut encoding = group.within("item-6");
+        assert_eq!(
+            dropdown_value(encoding.find("btn").label()).as_deref(),
+            Some("Unicode (UTF-8)")
+        );
         encoding.click("btn", cx);
     });
     in_frame(cx, handle, |window, cx| {
@@ -897,12 +1310,46 @@ async fn a_remote_terminals_menu_copies_the_host_address_and_id(cx: &mut TestApp
     assert_eq!(pick(cx, 2), Some(public_id));
 }
 
+/// A remote terminal tab's menu copies the host's ID right after its
+/// address, as the terminal's own menu does.
+#[gpui_kit::test]
+async fn a_remote_terminal_tabs_menu_copies_the_host_id_after_the_address(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    let public_id = workspace.read_with(cx, |workspace, cx| {
+        let store = workspace.store().read(cx);
+        store.host(HostId(WEB_01)).unwrap().public_id.to_string()
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.right_click(("terminal-tab", INITIAL_WEB_TERMINAL), cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        let mut popup = window.within("popup-menu");
+        let labels: Vec<_> = (0..)
+            .map_while(|item: usize| {
+                popup
+                    .try_find(item)
+                    .map(|item| item.label().map(str::to_owned))
+            })
+            .collect();
+        let ip = labels
+            .iter()
+            .position(|label| label.as_deref() == Some("复制 IP"))
+            .expect("the menu copies the address");
+        assert_eq!(labels[ip + 1].as_deref(), Some("复制 ID"));
+        popup.click(ip + 1, cx);
+    });
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some(public_id)
+    );
+}
+
 #[gpui_kit::test]
 async fn right_click_pastes_or_does_nothing_when_set_to(cx: &mut TestAppContext) {
     let factory = Arc::new(FakeTerminalFactory::default());
     let (handle, workspace) = open_running_local_terminal(cx, factory.clone()).await;
     let settings = cx.update(|cx| workspace.read(cx).settings().clone());
-    let right_click = |cx: &mut TestAppContext, action: RightClick, clipboard: &str| {
+    let right_click = |cx: &mut TestAppContext, action: ClickAction, clipboard: &str| {
         cx.update(|cx| {
             settings.update(cx, |settings, cx| {
                 settings.update(
@@ -920,12 +1367,48 @@ async fn right_click_pastes_or_does_nothing_when_set_to(cx: &mut TestAppContext)
         });
     };
 
-    right_click(cx, RightClick::Paste, "粘贴一次");
+    right_click(cx, ClickAction::Paste, "粘贴一次");
     take_written(cx, handle, &factory, "粘贴一次").await;
 
     // Nothing is pasted: had it been, the next paste would follow it.
-    right_click(cx, RightClick::Nothing, "不该粘贴");
-    right_click(cx, RightClick::Paste, "再粘贴");
+    right_click(cx, ClickAction::Nothing, "不该粘贴");
+    right_click(cx, ClickAction::Paste, "再粘贴");
+    take_written(cx, handle, &factory, "再粘贴").await;
+}
+
+#[gpui_kit::test]
+async fn middle_click_pastes_or_does_nothing_when_set_to(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, workspace) = open_running_local_terminal(cx, factory.clone()).await;
+    let settings = cx.update(|cx| workspace.read(cx).settings().clone());
+    let middle_click = |cx: &mut TestAppContext, action: ClickAction, clipboard: &str| {
+        cx.update(|cx| {
+            settings.update(cx, |settings, cx| {
+                settings.update(
+                    |settings| settings.terminal_interaction.middle_click = action,
+                    cx,
+                )
+            });
+            cx.write_to_clipboard(ClipboardItem::new_string(clipboard.into()));
+        });
+        in_frame(cx, handle, |window, cx| {
+            window.click_with_options(
+                ("local-terminal", 1_u64),
+                ClickOptions::new().with_button(MouseButton::Middle),
+                cx,
+            )
+        });
+        in_frame(cx, handle, |window, _| {
+            assert!(window.try_find("popup-menu").is_none())
+        });
+    };
+
+    middle_click(cx, ClickAction::Paste, "粘贴一次");
+    take_written(cx, handle, &factory, "粘贴一次").await;
+
+    // Nothing is pasted: had it been, the next paste would follow it.
+    middle_click(cx, ClickAction::Nothing, "不该粘贴");
+    middle_click(cx, ClickAction::Paste, "再粘贴");
     take_written(cx, handle, &factory, "再粘贴").await;
 }
 
@@ -1057,13 +1540,14 @@ async fn the_terminal_font_setting_reaches_open_terminals_and_the_preview(cx: &m
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let field = |window: &mut gpui_kit::Window, item: usize| {
-            window
-                .within("settings")
-                .within("group-0")
-                .within(format!("item-{item}"))
-                .find("btn")
-                .label()
-                .map(str::to_string)
+            dropdown_value(
+                window
+                    .within("settings")
+                    .within("group-0")
+                    .within(format!("item-{item}"))
+                    .find("btn")
+                    .label(),
+            )
         };
         assert_eq!(field(window, 0), Some(format!("{default_family}（默认）")));
         assert_eq!(field(window, 1).as_deref(), Some("16"));
@@ -1432,7 +1916,7 @@ async fn links_open_with_the_command_key_and_show_where_they_lead(cx: &mut TestA
             Some("https://example.com/docs")
         );
         let link = cell_center(window, &factory, 2, 1);
-        click_at(window, link, gpui_kit::Modifiers::secondary_key(), cx);
+        click_at(window, link, gpui_kit::Modifiers::secondary_key(cx), cx);
     });
     assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/docs"));
 }
@@ -1472,6 +1956,139 @@ async fn take_written(
         .clear();
 }
 
+/// A drag with modifiers held, from one point to another.
+fn drag_with(
+    window: &mut gpui_kit::Window,
+    from: gpui_kit::Point<gpui_kit::Pixels>,
+    to: gpui_kit::Point<gpui_kit::Pixels>,
+    modifiers: gpui_kit::Modifiers,
+    cx: &mut App,
+) {
+    use gpui_kit::{MouseDownEvent, MouseUpEvent};
+    let at = |position, pressed_button| {
+        MouseMoveEvent {
+            position,
+            pressed_button,
+            modifiers,
+        }
+        .to_platform_input()
+    };
+    window.dispatch_event(at(from, None), cx);
+    window.render_frame(cx);
+    window.dispatch_event(
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position: from,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }
+        .to_platform_input(),
+        cx,
+    );
+    for step in 1..=4 {
+        let fraction = step as f32 / 4.;
+        let position = point(
+            from.x + (to.x - from.x) * fraction,
+            from.y + (to.y - from.y) * fraction,
+        );
+        window.dispatch_event(at(position, Some(MouseButton::Left)), cx);
+    }
+    window.dispatch_event(
+        MouseUpEvent {
+            button: MouseButton::Left,
+            position: to,
+            modifiers,
+            click_count: 1,
+        }
+        .to_platform_input(),
+        cx,
+    );
+    window.render_frame(cx);
+}
+
+/// What `CopyTerminal` puts on the clipboard.
+fn copied(cx: &mut TestAppContext, handle: WindowHandle<Root>) -> Option<String> {
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(String::new())));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(CopyTerminal), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+}
+
+/// A table printed below the prompt line, rows 1 to 3; its NAME column
+/// starts at column 5.
+const TABLE: &str = "ID   NAME\r\n7f2  web\r\n3a9  db\r\ndone";
+
+/// From the left half of the first cell to the right half of the last:
+/// columns 5 to 7 of rows 1 to 3.
+fn name_column(
+    window: &mut gpui_kit::Window,
+    factory: &FakeTerminalFactory,
+) -> (
+    gpui_kit::Point<gpui_kit::Pixels>,
+    gpui_kit::Point<gpui_kit::Pixels>,
+) {
+    let from = cell_center(window, factory, 5, 1);
+    let to = cell_center(window, factory, 7, 3);
+    (point(from.x - px(2.), from.y), point(to.x + px(2.), to.y))
+}
+
+/// Alt and a drag select a rectangle, as in PuTTY and Windows Terminal
+/// (Option on a Mac): a column of a table, without what is left and right
+/// of it (issue #186).
+#[gpui_kit::test]
+async fn alt_and_a_drag_select_a_rectangle(cx: &mut TestAppContext) {
+    let (handle, _, factory) = terminal_printing(cx, TABLE, "done").await;
+    in_frame(cx, handle, |window, cx| {
+        let (from, to) = name_column(window, &factory);
+        drag_with(window, from, to, gpui_kit::Modifiers::alt(), cx);
+    });
+    assert_eq!(copied(cx, handle).as_deref(), Some("NAM\nweb\ndb"));
+    // Without Alt the same drag takes the lines in between whole.
+    in_frame(cx, handle, |window, cx| {
+        let (from, to) = name_column(window, &factory);
+        drag_with(window, from, to, gpui_kit::Modifiers::none(), cx);
+    });
+    assert_eq!(
+        copied(cx, handle).as_deref(),
+        Some("NAME\n7f2  web\n3a9  db")
+    );
+}
+
+/// A program using the mouse still hears an Alt drag; Shift takes the
+/// mouse back for selecting, and Alt with it still selects a rectangle.
+#[gpui_kit::test]
+async fn shift_and_alt_select_a_rectangle_under_a_program_using_the_mouse(cx: &mut TestAppContext) {
+    let (handle, _, factory) = terminal_printing(
+        cx,
+        "\x1b[?1000h\x1b[?1006hID   NAME\r\n7f2  web\r\n3a9  db\r\ndone",
+        "done",
+    )
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        let (from, to) = name_column(window, &factory);
+        drag_with(window, from, to, gpui_kit::Modifiers::alt(), cx);
+    });
+    // The left button with Alt (8), pressed at column 6, row 2 and
+    // released at column 8, row 4, counted from 1.
+    take_written(cx, handle, &factory, "\x1b[<8;6;2M\x1b[<8;8;4m").await;
+
+    in_frame(cx, handle, |window, cx| {
+        let (from, to) = name_column(window, &factory);
+        let shift_alt = gpui_kit::Modifiers {
+            shift: true,
+            alt: true,
+            ..Default::default()
+        };
+        drag_with(window, from, to, shift_alt, cx);
+    });
+    assert_eq!(copied(cx, handle).as_deref(), Some("NAM\nweb\ndb"));
+    assert_eq!(factory.written_text(), "");
+}
+
 #[gpui_kit::test]
 async fn programs_that_ask_for_the_mouse_hear_clicks_and_the_wheel(cx: &mut TestAppContext) {
     // 1000: clicks, 1006: SGR encoding.
@@ -1490,17 +2107,259 @@ async fn programs_that_ask_for_the_mouse_hear_clicks_and_the_wheel(cx: &mut Test
         click_at(window, cell, gpui_kit::Modifiers::shift(), cx);
         let position = cell_center(window, &factory, 4, 1);
         window.dispatch_event(
-            gpui_kit::ScrollWheelEvent {
+            gpui_kit::ScrollEvent {
                 position,
                 delta: gpui_kit::ScrollDelta::Lines(point(0., 1.)),
                 modifiers: gpui_kit::Modifiers::default(),
                 touch_phase: gpui_kit::TouchPhase::Moved,
+                source: gpui_kit::ScrollSource::Pointer,
             }
             .to_platform_input(),
             cx,
         );
     });
     take_written(cx, handle, &factory, "\x1b[<64;5;2M").await;
+}
+
+/// 中键行为 and 右键行为 make way for a program that asked for the mouse:
+/// it hears the middle and the right button, and nothing is pasted and no
+/// menu opens, unless Shift is held, as in xterm (issue #89: herdr's own
+/// menu on its tabs).
+#[gpui_kit::test]
+async fn a_program_that_asked_for_the_mouse_hears_the_middle_and_right_buttons(
+    cx: &mut TestAppContext,
+) {
+    let (handle, workspace, factory) =
+        terminal_printing(cx, "\x1b[?1000h\x1b[?1006hmouse on", "mouse on").await;
+    cx.update(|cx| {
+        let settings = workspace.read(cx).settings().clone();
+        settings.update(cx, |settings, cx| {
+            settings.update(
+                |settings| settings.terminal_interaction.middle_click = ClickAction::Paste,
+                cx,
+            )
+        });
+        cx.write_to_clipboard(ClipboardItem::new_string("剪贴板".into()));
+    });
+    let click = |cx: &mut TestAppContext, button: MouseButton, modifiers: gpui_kit::Modifiers| {
+        in_frame(cx, handle, |window, cx| {
+            let cell = cell_center(window, &factory, 2, 0);
+            button_click_at(window, cell, button, modifiers, cx);
+        });
+    };
+
+    click(cx, MouseButton::Middle, gpui_kit::Modifiers::none());
+    take_written(cx, handle, &factory, "\x1b[<1;3;1M\x1b[<1;3;1m").await;
+
+    click(cx, MouseButton::Middle, gpui_kit::Modifiers::shift());
+    take_written(cx, handle, &factory, "剪贴板").await;
+
+    click(cx, MouseButton::Right, gpui_kit::Modifiers::none());
+    take_written(cx, handle, &factory, "\x1b[<2;3;1M\x1b[<2;3;1m").await;
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("popup-menu").is_none())
+    });
+
+    click(cx, MouseButton::Right, gpui_kit::Modifiers::shift());
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("popup-menu").is_some())
+    });
+    assert_eq!(factory.written_text(), "");
+}
+
+/// A program that turned on every motion (1003) and turns it off as 1000
+/// and 1002, as tmux 2.4 to 3.1 do on detaching, gives the mouse back, as
+/// in xterm (issue #150): moving it tells the shell nothing, and a drag
+/// selects.
+#[gpui_kit::test]
+async fn turning_off_any_mouse_tracking_gives_the_mouse_back(cx: &mut TestAppContext) {
+    let (handle, workspace, factory) = terminal_printing(
+        cx,
+        "\x1b[?1006h\x1b[?1003h\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?1005ldetached",
+        "detached",
+    )
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        let bounds = window.find(("local-terminal", 1_u64)).bounds();
+        let row = cell_center(window, &factory, 0, 1).y;
+        let to = cell_center(window, &factory, 8, 1);
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: to,
+                pressed_button: None,
+                modifiers: gpui_kit::Modifiers::none(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.drag(point(bounds.left() + px(1.), row), to, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(factory.written_text(), "", "the shell hears of no mouse");
+    let terminal = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .local_terminal(LocalTerminalId(1))
+            .expect("local terminal exists")
+            .read(cx)
+            .terminal()
+            .clone()
+    });
+    terminal.update(cx, |terminal, cx| terminal.copy_selection(cx));
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref().map(str::trim_end), Some("detached"));
+}
+
+/// The terminal's recording badge, while there is one.
+fn recording_badge(cx: &mut TestAppContext, handle: WindowHandle<Root>) -> bool {
+    in_frame(cx, handle, |window, _| {
+        window.try_find("terminal-recording").is_some()
+    })
+}
+
+/// A recording's file, its lines ending as on any system.
+fn recorded(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .replace("\r\n", "\n")
+}
+
+/// 录制当前终端 (issue #121): the file is chosen in the save panel, in
+/// Downloads at first, then where the last one went. While it records, the
+/// badge says so; the file gets what the terminal shows from then on, as
+/// text, typing as echoed, the line the cursor is on last; nothing after.
+#[gpui_kit::test]
+async fn a_recording_keeps_what_the_terminal_shows_until_it_stops(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, workspace) = open_running_local_terminal(cx, factory.clone()).await;
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        local_screen(&workspace, cx).contains("会议纪要")
+    })
+    .await;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("ShellRS-20261123-174322.log");
+
+    in_frame(cx, handle, |window, cx| {
+        window.click(("local-terminal", 1_u64), cx);
+        window.dispatch_action(Box::new(RecordTerminal), cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|offered| {
+        assert_eq!(offered, std::path::Path::new("/local/tester/Downloads"));
+        Some(path.clone())
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("terminal-recording").is_some()
+    })
+    .await;
+    assert!(path.exists());
+
+    // The fake shell echoes what is typed: Enter and Ctrl+J end a line.
+    in_frame(cx, handle, |window, cx| {
+        window.input("echo 你好", cx);
+        window.press("enter", cx);
+        window.press("ctrl-j", cx);
+        window.input("exit", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        local_screen(&workspace, cx).contains("exit")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(StopRecordingTerminal), cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.notifications(cx).len() == 1
+    })
+    .await;
+    assert!(!recording_badge(cx, handle));
+    assert_eq!(recorded(&path), "echo 你好\nexit\n");
+
+    // Typed after it stopped: not in it.
+    in_frame(cx, handle, |window, cx| {
+        window.press("enter", cx);
+        window.press("ctrl-j", cx);
+        window.input("later", cx);
+        window.press("enter", cx);
+        window.press("ctrl-j", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        local_screen(&workspace, cx).contains("later")
+    })
+    .await;
+    cx.run_until_parked();
+    assert_eq!(recorded(&path), "echo 你好\nexit\n");
+
+    // The next is offered where this one went; cancelled, none starts.
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(RecordTerminal), cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|offered| {
+        assert_eq!(offered, folder.path());
+        None
+    });
+    cx.run_until_parked();
+    assert!(!recording_badge(cx, handle));
+}
+
+/// Closing the tab of a terminal being recorded keeps the recording, the
+/// line the cursor was on last.
+#[gpui_kit::test]
+async fn closing_a_recorded_terminal_keeps_its_recording(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, workspace) = open_running_local_terminal(cx, factory).await;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("closed.log");
+    in_frame(cx, handle, |window, cx| {
+        window.click(("local-terminal", 1_u64), cx);
+        window.dispatch_action(Box::new(RecordTerminal), cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("terminal-recording").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| window.input("uptime", cx));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        local_screen(&workspace, cx).contains("uptime")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.click(("close-local-terminal", 1_u64), cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.notifications(cx).len() == 1
+    })
+    .await;
+    assert_eq!(recorded(&path), "uptime\n");
+}
+
+/// A file that cannot be written says why, and nothing records.
+#[gpui_kit::test]
+async fn a_recording_that_cannot_start_says_why(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, _) = open_running_local_terminal(cx, factory).await;
+    let folder = tempfile::tempdir().unwrap();
+    in_frame(cx, handle, |window, cx| {
+        window.click(("local-terminal", 1_u64), cx);
+        window.dispatch_action(Box::new(RecordTerminal), cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|_| Some(folder.path().join("gone").join("x.log")));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.notifications(cx).len() == 1
+    })
+    .await;
+    assert!(!recording_badge(cx, handle));
 }
 
 #[gpui_kit::test]
@@ -1522,12 +2381,54 @@ async fn the_scrollbar_scrolls_back_through_the_history(cx: &mut TestAppContext)
     assert!(!lines.contains("end"), "{lines}");
 }
 
+/// Shift+PageUp and Shift+PageDown page through the history, everywhere
+/// (issue #148); the program hears neither.
+#[gpui_kit::test]
+async fn shift_page_keys_page_through_the_history(cx: &mut TestAppContext) {
+    let text: String = (1..=200).map(|line| format!("line {line}\r\n")).collect();
+    let (handle, workspace, factory) =
+        terminal_printing(cx, String::leak(text + "end"), "end").await;
+    let screen = |cx: &mut TestAppContext| cx.read(|cx| local_screen(&workspace, cx));
+    let number = |line: &str| {
+        line.strip_prefix("line ")
+            .and_then(|number| number.parse::<usize>().ok())
+    };
+    let top = screen(cx).lines().find_map(number).unwrap();
+
+    // A page: the line above the top one is now at the bottom.
+    in_frame(cx, handle, |window, cx| window.press("shift-pageup", cx));
+    let lines = screen(cx);
+    assert_eq!(
+        lines.lines().rev().find_map(number),
+        Some(top - 1),
+        "{lines}"
+    );
+    in_frame(cx, handle, |window, cx| window.press("shift-pagedown", cx));
+    let lines = screen(cx);
+    assert!(lines.contains("end"), "{lines}");
+    assert_eq!(factory.written_text(), "");
+}
+
+/// A full-screen program has no history, so it gets the keys, as less's
+/// Shift+PageUp.
+#[gpui_kit::test]
+async fn a_full_screen_program_gets_the_shift_page_keys(cx: &mut TestAppContext) {
+    let (handle, _, factory) = terminal_printing(cx, "\x1b[?1049hfull screen", "full screen").await;
+    in_frame(cx, handle, |window, cx| {
+        window.press("shift-pageup", cx);
+        window.press("shift-pagedown", cx);
+    });
+    take_written(cx, handle, &factory, "\x1b[5;2~\x1b[6;2~").await;
+}
+
 /// A selection dragged past the bottom takes the view down with it, step
 /// by step while the pointer stays out there, as in every editor; the wheel
 /// turned while dragging does the same. It stops once let go.
 #[gpui_kit::test]
 async fn a_selection_dragged_past_the_edge_scrolls_on(cx: &mut TestAppContext) {
-    use gpui_kit::{MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollWheelEvent, TouchPhase};
+    use gpui_kit::{
+        MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase,
+    };
 
     let text: String = (1..=200).map(|line| format!("line {line}\r\n")).collect();
     let (handle, workspace, _) = terminal_printing(cx, String::leak(text + "end"), "end").await;
@@ -1587,11 +2488,12 @@ async fn a_selection_dragged_past_the_edge_scrolls_on(cx: &mut TestAppContext) {
     // The wheel, still dragging, takes it further.
     in_frame(cx, handle, |window, cx| {
         window.dispatch_event(
-            ScrollWheelEvent {
+            ScrollEvent {
                 position: point(terminal.left() + px(40.), terminal.bottom() - px(4.)),
                 delta: ScrollDelta::Lines(point(0., -5.)),
                 modifiers: Default::default(),
                 touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
             }
             .to_platform_input(),
             cx,
@@ -2101,4 +3003,277 @@ async fn duplicating_a_terminal_without_a_reported_directory_only_copies_its_nam
     })
     .await;
     assert!(!factory.written_text().contains("cd --"));
+}
+
+/// Duplicating a terminal in another split pane opens the new tab in that
+/// pane rather than the first tab group, leaving the first pane's displayed
+/// tab untouched (issue #105).
+#[gpui_kit::test]
+async fn duplicating_a_terminal_in_a_split_opens_the_copy_in_the_same_pane(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::Placement;
+    use gpui_kit::component::dock::{DockPlacement, InsertTarget, PanelId};
+
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, workspace) = open_workspace_with_remote_factory(cx, HostStore::seed(), factory);
+    // Split staging-api out into a second pane on the right, then add db-01
+    // to the first pane and switch back to web-01 so the first pane is not on
+    // its last tab.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let staging_panel = PanelId::from(
+            workspace
+                .read(cx)
+                .remote_terminal(RemoteTerminalId(INITIAL_STAGING_TERMINAL))
+                .expect("seeded staging terminal")
+                .entity_id(),
+        );
+        let area = workspace.read(cx).dock_area().clone();
+        area.update(cx, |area, cx| {
+            let node = area
+                .layout(DockPlacement::Center)
+                .and_then(|tree| tree.find_panel_node(staging_panel))
+                .expect("in the center");
+            area.move_panel(
+                staging_panel,
+                InsertTarget::Split {
+                    node,
+                    placement: Placement::Right,
+                    size: None,
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within("host-tree")
+            .double_click(("host-row", DB_01), cx);
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        let web_panel = PanelId::from(
+            workspace
+                .read(cx)
+                .remote_terminal(RemoteTerminalId(INITIAL_WEB_TERMINAL))
+                .expect("seeded web terminal")
+                .entity_id(),
+        );
+        let area = workspace.read(cx).dock_area().clone();
+        area.update(cx, |area, cx| area.select_panel(web_panel, window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find(("terminal", INITIAL_WEB_TERMINAL)).visible());
+        assert!(
+            window
+                .find(("terminal", INITIAL_STAGING_TERMINAL))
+                .visible()
+        );
+        window.dispatch_action(
+            Box::new(DuplicateTerminal(RemoteTerminalId(
+                INITIAL_STAGING_TERMINAL,
+            ))),
+            cx,
+        );
+    });
+
+    let copied = RemoteTerminalId(FIRST_NEW_TERMINAL + 1);
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        remote_lifecycle(&workspace, copied, cx) == TerminalLifecycle::Running
+    })
+    .await;
+
+    in_frame(cx, handle, |window, _| {
+        // The first pane still displays web-01, while the right pane displays
+        // the duplicated staging-api tab.
+        assert!(window.find(("terminal", INITIAL_WEB_TERMINAL)).visible());
+        assert!(window.find(("terminal", copied.0)).visible());
+        assert!(
+            window
+                .try_find(("terminal", INITIAL_STAGING_TERMINAL))
+                .is_none()
+        );
+    });
+
+    cx.update(|cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(
+            ws.active_tab(),
+            Some(shellrs::app::CenterTab::Terminal(copied))
+        );
+        let staging_panel = PanelId::from(
+            ws.remote_terminal(RemoteTerminalId(INITIAL_STAGING_TERMINAL))
+                .unwrap()
+                .entity_id(),
+        );
+        let copied_panel = PanelId::from(ws.remote_terminal(copied).unwrap().entity_id());
+        let web_panel = PanelId::from(
+            ws.remote_terminal(RemoteTerminalId(INITIAL_WEB_TERMINAL))
+                .unwrap()
+                .entity_id(),
+        );
+        let area = ws.dock_area().read(cx);
+        let tree = area.layout(DockPlacement::Center).expect("center layout");
+        let staging_group = tree.find_panel_node(staging_panel).expect("staging group");
+        let copied_group = tree.find_panel_node(copied_panel).expect("copied group");
+        let web_group = tree.find_panel_node(web_panel).expect("web group");
+        assert_eq!(copied_group, staging_group);
+        assert_ne!(copied_group, web_group);
+    });
+}
+
+/// What a host types once logged in: a line at a time after the shell's
+/// output, on every connection of its tab, and nothing in the other tabs.
+#[gpui_kit::test]
+async fn a_host_types_its_login_commands_on_every_connection(cx: &mut TestAppContext) {
+    let mut store = HostStore::seed();
+    let web = HostId(WEB_01);
+    let typing = store
+        .host(web)
+        .unwrap()
+        .draft()
+        .with_login_commands("sudo -i\ncd /srv/app");
+    store.update_unnotified(web, typing);
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, workspace) = open_workspace_with_remote_factory(cx, store, factory.clone());
+    let terminal = RemoteTerminalId(INITIAL_WEB_TERMINAL);
+    // Each run's writes, as text: the web host's tab and the staging host's
+    // share the factory.
+    let runs = || {
+        let mut runs = std::collections::BTreeMap::<usize, Vec<String>>::new();
+        for (run, bytes) in factory.writes_by_run.lock().unwrap().iter() {
+            runs.entry(*run)
+                .or_default()
+                .push(String::from_utf8_lossy(bytes).into_owned());
+        }
+        runs
+    };
+    let typed = ["sudo -i\r".to_string(), "cd /srv/app\r".to_string()];
+    let typing_runs = |runs: &std::collections::BTreeMap<usize, Vec<String>>| {
+        runs.values().filter(|writes| **writes == typed).count()
+    };
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, _| {
+        typing_runs(&runs()) == 1
+    })
+    .await;
+    assert_eq!(factory.starts(), 2);
+    // The staging host's tab typed nothing.
+    assert_eq!(runs().len(), 1);
+
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(ReconnectTerminal(terminal)), cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+        remote_lifecycle(&workspace, terminal, cx) == TerminalLifecycle::Running
+            && typing_runs(&runs()) == 2
+    })
+    .await;
+    assert_eq!(factory.starts(), 3);
+}
+
+/// A copy of a tab whose host types something once logged in restores the
+/// source's folder after those lines, which may change it (`sudo -i`).
+#[gpui_kit::test]
+async fn a_copy_restores_its_folder_after_the_login_commands(cx: &mut TestAppContext) {
+    let mut store = HostStore::seed();
+    let web = HostId(WEB_01);
+    let typing = store
+        .host(web)
+        .unwrap()
+        .draft()
+        .with_login_commands("sudo -i");
+    store.update_unnotified(web, typing);
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, workspace) = open_workspace_with_remote_factory(cx, store, factory.clone());
+    let source = RemoteTerminalId(INITIAL_WEB_TERMINAL);
+    let copied = RemoteTerminalId(FIRST_NEW_TERMINAL);
+    let writes_of = |run: usize| -> Vec<String> {
+        factory
+            .writes_by_run
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(each, _)| *each == run)
+            .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
+            .collect()
+    };
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, _| {
+        writes_of(1) == ["sudo -i\r"]
+    })
+    .await;
+    cx.update(|cx| {
+        let panel = workspace.read(cx).remote_terminal(source).unwrap().clone();
+        let terminal = panel.read(cx).terminal().clone();
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            "\x1b]1337;CurrentDir=/srv/app\x07".into(),
+        ));
+        terminal.update(cx, |terminal, cx| terminal.paste_clipboard(cx));
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        workspace
+            .read(cx)
+            .remote_terminal(source)
+            .unwrap()
+            .read(cx)
+            .terminal()
+            .read(cx)
+            .directory(cx)
+            .is_some_and(|reported| reported.path == "/srv/app")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-search", cx);
+        window.dispatch_action(Box::new(DuplicateTerminal(source)), cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+        remote_lifecycle(&workspace, copied, cx) == TerminalLifecycle::Running
+            && writes_of(3).len() == 2
+    })
+    .await;
+    assert_eq!(writes_of(3), ["sudo -i\r", "cd -- '/srv/app'\r"]);
+}
+
+/// A folder opened with ShellRS, from Finder or the Dock icon, gets a local
+/// terminal there, in front; a file gets nothing (issue #146).
+#[gpui_kit::test]
+async fn a_folder_opened_with_shellrs_gets_a_local_terminal_there(cx: &mut TestAppContext) {
+    let local = Arc::new(FixedLocalTerminalTransportProvider::new(Arc::new(
+        FakeTerminalFactory::default(),
+    )));
+    let (handle, workspace) =
+        open_workspace_with_local_terminals(cx, local.clone(), size(px(1280.), px(800.)));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes.txt");
+    std::fs::write(&file, "").unwrap();
+    shellrs::app::note_opened_urls(vec![
+        url::Url::from_file_path(&file).unwrap().to_string(),
+        url::Url::from_directory_path(dir.path())
+            .unwrap()
+            .to_string(),
+    ]);
+    cx.update_window(handle.into(), |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_requested_folders(window, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(
+            workspace.read(cx).active_tab(),
+            Some(shellrs::app::CenterTab::LocalTerminal(LocalTerminalId(1)))
+        );
+    });
+    let launches = local.launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].directory.as_deref(), Some(dir.path()));
+    assert!(shellrs::app::take_opened_folders().is_empty());
 }

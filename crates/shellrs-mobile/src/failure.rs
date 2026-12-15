@@ -678,6 +678,18 @@ pub enum RouteFailure {
     ProxyUnreachable { host: String, port: u16 },
     /// The proxy answered other than with a tunnel.
     Proxy,
+    /// The proxy command could not be started.
+    ProxyCommand,
+    /// The proxy command ended while the connection was being made: its
+    /// exit code (none when a signal ended it) and the last lines it wrote
+    /// to stderr.
+    ProxyCommandExited { code: Option<i32>, output: String },
+    /// The host or user that `%token` stands for is not one word to the
+    /// shell, so the command is not run.
+    ProxyCommandUnsafe { token: String },
+    /// A phone runs no proxy commands: a host that connects through one
+    /// connects from a computer only.
+    ProxyCommandUnsupported,
 }
 
 impl From<&ssh::RouteFailure> for RouteFailure {
@@ -703,6 +715,15 @@ impl From<&ssh::RouteFailure> for RouteFailure {
                 port: *port,
             },
             ssh::RouteFailure::Proxy => Self::Proxy,
+            ssh::RouteFailure::ProxyCommand => Self::ProxyCommand,
+            ssh::RouteFailure::ProxyCommandExited { code, output } => Self::ProxyCommandExited {
+                code: *code,
+                output: output.clone(),
+            },
+            ssh::RouteFailure::ProxyCommandUnsafe { token } => Self::ProxyCommandUnsafe {
+                token: token.to_string(),
+            },
+            ssh::RouteFailure::ProxyCommandUnsupported => Self::ProxyCommandUnsupported,
         }
     }
 }
@@ -770,6 +791,8 @@ pub enum ChannelError {
     ExecSendFailed,
     ExecRefused,
     ExecTimeout,
+    /// The connection went away before the command said how it ended.
+    ExecLost,
     SftpRefused,
     SftpTimeout,
     /// A bastion host's link carries the shell and nothing else.
@@ -789,6 +812,7 @@ impl From<&ssh::ChannelError> for ChannelError {
             ssh::ChannelError::ExecSendFailed => Self::ExecSendFailed,
             ssh::ChannelError::ExecRefused => Self::ExecRefused,
             ssh::ChannelError::ExecTimeout => Self::ExecTimeout,
+            ssh::ChannelError::ExecLost => Self::ExecLost,
             ssh::ChannelError::SftpRefused => Self::SftpRefused,
             ssh::ChannelError::SftpTimeout => Self::SftpTimeout,
             ssh::ChannelError::ShellOnly => Self::ShellOnly,

@@ -24,6 +24,9 @@ use crate::{
 /// How long a test may take, not counting the time a person spends deciding
 /// whether to trust the host key.
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// [`TEST_TIMEOUT`] through a proxy command, which may first have the user
+/// sign in in the browser: a little longer than the SSH core gives it.
+const PROXY_COMMAND_TEST_TIMEOUT: Duration = Duration::from_secs(130);
 
 /// Tests a login through the same connector as terminals and SFTP, so host
 /// trust goes through the same file and lock.
@@ -87,19 +90,21 @@ impl SshConnectionTester {
             Arc::new(FormSecrets::new(&request, self.connector.secrets().clone()));
         let (broker, host_trust, _shutdown) = test_broker(trust);
 
+        let timeout = match login.route {
+            LoginRoute::ProxyCommand(_) => PROXY_COMMAND_TEST_TIMEOUT,
+            _ => TEST_TIMEOUT,
+        };
         let connected = timeout_excluding_prompts(
             self.connector
                 .connect_with(&config, broker.clone(), &secrets),
             broker.prompt_activity_receiver(),
-            TEST_TIMEOUT,
+            timeout,
         )
         .await
         .and_then(|result| result);
         match connected {
             Ok((handle, _)) => {
-                let _ = handle
-                    .disconnect(russh::Disconnect::ByApplication, "connection test", "zh-CN")
-                    .await;
+                super::hang_up(handle, "connection test").await;
                 Ok(())
             }
             // The server wanted the password that was left empty: that, not
@@ -157,8 +162,14 @@ async fn resolve_first_leg(route: &LoginRoute, host: &str, port: u16) -> Result<
     let first = match route {
         LoginRoute::Direct => Some((host, port)),
         LoginRoute::Proxy(proxy) => Some((proxy.host.as_str(), proxy.port)),
+        // The command itself resolves the host; nothing to look up here.
+        LoginRoute::ProxyCommand(_) => None,
         LoginRoute::Jump(hops) => match hops.first() {
-            Some(JumpLogin::Host { login, .. }) => Some((login.host.as_str(), login.port)),
+            Some(JumpLogin::Host { login, .. }) => match &login.route {
+                LoginRoute::Proxy(proxy) => Some((proxy.host.as_str(), proxy.port)),
+                LoginRoute::ProxyCommand(_) => None,
+                LoginRoute::Direct | LoginRoute::Jump(_) => Some((login.host.as_str(), login.port)),
+            },
             _ => None,
         },
     };
@@ -265,9 +276,13 @@ impl FormSecrets {
                 typed.push((SecretRef::passphrase(path), owned(request.passphrase())));
             }
         }
-        // The proxy is the form's whichever way the host logs in.
+        // The proxy is the form's whichever way the host logs in, and so
+        // are the one-time codes; their secret left empty is the saved one.
         if let Some(proxy) = login.route.proxy_password() {
             typed.push((proxy, owned(request.proxy_password())));
+        }
+        if let (Some(totp), Some(secret)) = (&login.totp, request.totp_secret()) {
+            typed.push((totp.secret.clone(), owned(Some(secret))));
         }
         Self { typed, fallback }
     }

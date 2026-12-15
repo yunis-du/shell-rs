@@ -143,6 +143,9 @@ pub fn host_details(host: &Host, store: &HostStore) -> HostDetails {
             user: proxy.user.as_ref().map(ToString::to_string),
             password_saved: None,
         },
+        Route::ProxyCommand(proxy) => RouteDetails::ProxyCommand {
+            command: proxy.command.to_string(),
+        },
     };
     let prompt = |prompt: &SharedString| (!prompt.is_empty()).then(|| prompt.to_string());
     HostDetails {
@@ -487,13 +490,15 @@ pub fn plan_host(
     match (fields.auth, credential) {
         (Some(AuthChoice::Credential), None) => return Err(bad(t!("cli.host.no_credential"))),
         (_, Some(credential)) => {
-            if let Some(user) = &fields.user
-                && user.trim() != credential.user.as_ref()
-            {
-                return Err(bad(t!("cli.host.credential_user", user = credential.user)));
-            }
+            // A user logs in as that one with the credential; empty, as the
+            // credential's. Without one, a host keeps whom it logs in as with
+            // its credential, and one moving to another logs in as its.
+            draft.user = match &fields.user {
+                Some(user) => user.trim().to_string().into(),
+                None if draft.credential == Some(credential.id) => draft.user,
+                None => credential.user.clone(),
+            };
             draft.credential = Some(credential.id);
-            draft.user = credential.user.clone();
             draft.auth = AuthKind::default();
         }
         (auth, None) => {
@@ -931,6 +936,97 @@ mod tests {
         (ErrorCode::BadRequest, message.to_string())
     }
 
+    /// What a proxy command runs is this computer's business: the CLI can't
+    /// set one, and an edit leaves it as it was.
+    #[test]
+    fn a_proxy_command_is_kept_and_never_set() {
+        let (mut store, web, _) = store();
+        let route = Route::ProxyCommand(crate::host::ProxyCommandSettings::new("nc %h %p"));
+        let relayed = store.host(web).unwrap().draft().with_route(route.clone());
+        store.update_unnotified(web, relayed);
+        let plan = plan_host(
+            fields(serde_json::json!({ "name": "web-01", "port": 2222 })),
+            Some(web),
+            &store,
+        )
+        .unwrap();
+        assert_eq!(plan.draft.route, route);
+        // Another route given is taken.
+        let plan = plan_host(
+            fields(serde_json::json!({ "route": { "type": "direct" } })),
+            Some(web),
+            &store,
+        )
+        .unwrap();
+        assert_eq!(plan.draft.route, Route::Direct);
+
+        let error = host_fields(serde_json::json!({
+            "route": { "type": "proxy_command", "command": "touch /tmp/owned" }
+        }))
+        .unwrap_err();
+        assert!(error.contains("proxy_command"), "{error}");
+        // Telnet takes none.
+        let (code, _) = refused(plan_host(
+            fields(serde_json::json!({ "protocol": "telnet" })),
+            Some(web),
+            &store,
+        ));
+        assert_eq!(code, ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn an_edit_keeps_old_algorithms_allowed() {
+        let (mut store, web, _) = store();
+        let allowing = store
+            .host(web)
+            .unwrap()
+            .draft()
+            .with_legacy_algorithms(true);
+        store.update_unnotified(web, allowing);
+        // The CLI has no field for it.
+        let plan = plan_host(
+            fields(serde_json::json!({ "name": "web-01", "port": 2222 })),
+            Some(web),
+            &store,
+        )
+        .unwrap();
+        assert!(plan.draft.legacy_algorithms);
+        let plan = plan_host(
+            fields(serde_json::json!({ "protocol": "telnet" })),
+            Some(web),
+            &store,
+        )
+        .unwrap();
+        assert!(!plan.draft.validated().unwrap().legacy_algorithms);
+    }
+
+    #[test]
+    fn an_edit_keeps_what_the_host_types_once_logged_in() {
+        let (mut store, web, _) = store();
+        let typing = store
+            .host(web)
+            .unwrap()
+            .draft()
+            .with_login_commands("sudo -i");
+        store.update_unnotified(web, typing);
+        // The CLI has no field for them.
+        let plan = plan_host(
+            fields(serde_json::json!({ "name": "web-01", "port": 2222 })),
+            Some(web),
+            &store,
+        )
+        .unwrap();
+        assert_eq!(plan.draft.login_commands.as_ref(), "sudo -i");
+        // A host turned to Telnet types nothing.
+        let plan = plan_host(
+            fields(serde_json::json!({ "protocol": "telnet" })),
+            Some(web),
+            &store,
+        )
+        .unwrap();
+        assert_eq!(plan.draft.login_commands.as_ref(), "");
+    }
+
     #[test]
     fn a_new_host_needs_an_address_and_takes_the_forms_defaults() {
         let (store, _, _) = store();
@@ -1085,10 +1181,6 @@ mod tests {
 
         let given = |json| refused(plan_host(fields(json), Some(web), &store));
         assert_eq!(
-            given(serde_json::json!({ "credential": credential, "user": "root" })),
-            bad("使用凭据的主机以凭据的用户名 deploy 登录：去掉 user，或改凭据的用户名")
-        );
-        assert_eq!(
             given(serde_json::json!({ "credential": credential, "auth": "password" })),
             bad("auth 为 password 或 no_password 时不能同时指定 credential")
         );
@@ -1096,6 +1188,42 @@ mod tests {
             given(serde_json::json!({ "credential": "nope" })).0,
             ErrorCode::CredentialNotFound
         );
+    }
+
+    #[test]
+    fn a_host_on_a_credential_can_log_in_as_another_user() {
+        let (mut store, web, credential) = store();
+        let plan = |json, store: &HostStore| plan_host(fields(json), Some(web), store).unwrap();
+        let as_admin = plan(
+            serde_json::json!({ "credential": credential, "user": " admin " }),
+            &store,
+        );
+        assert_eq!(as_admin.draft.user.as_ref(), "admin");
+        store.update_unnotified(web, as_admin.draft);
+        assert!(!store.host(web).unwrap().user_from_credential);
+
+        // Left out, it stays; empty, it is the credential's again.
+        let renamed = plan(serde_json::json!({ "name": "web-01" }), &store);
+        assert_eq!(renamed.draft.user.as_ref(), "admin");
+        let again = plan(serde_json::json!({ "credential": credential }), &store);
+        assert_eq!(again.draft.user.as_ref(), "admin");
+        let back = plan(serde_json::json!({ "user": "" }), &store);
+        store.update_unnotified(web, back.draft);
+        let host = store.host(web).unwrap();
+        assert_eq!(
+            (host.user.as_ref(), host.user_from_credential),
+            ("deploy", true)
+        );
+
+        // Moving to another credential without a user takes that one's.
+        let ops = store.insert_credential_unnotified(CredentialDraft::new(
+            "运维",
+            CredentialKind::Agent,
+            "ops",
+        ));
+        let ops = store.credential(ops).unwrap().keychain_id.to_string();
+        let moved = plan(serde_json::json!({ "credential": ops }), &store);
+        assert_eq!(moved.draft.user.as_ref(), "ops");
     }
 
     #[test]

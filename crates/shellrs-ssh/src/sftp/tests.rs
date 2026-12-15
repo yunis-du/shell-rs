@@ -2,7 +2,10 @@ use super::{
     client::RemoteFs,
     control::TransferControl,
     download::DownloadBatch,
-    edit::{ReadFailure, SaveFailure, read_text, read_whole, write_in_place},
+    edit::{
+        ReadFailure, SaveFailure, fetch_to_file, read_text, read_whole, write_file_in_place,
+        write_in_place,
+    },
     journal::{DownloadJournal, Journal, SourceMetadata, partial_path},
     upload::UploadBatch,
     *,
@@ -21,6 +24,8 @@ struct Node {
     metadata: FileMetadata,
     data: Vec<u8>,
     link: String,
+    /// `(uid, gid)`.
+    ids: (u32, u32),
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
@@ -41,6 +46,8 @@ struct Remote {
     reads: Cell<usize>,
     short_reads: Cell<bool>,
     renames: Cell<usize>,
+    /// `setstat` requests sent by 属性.
+    setstats: Cell<usize>,
     denied: RefCell<Option<String>>,
 }
 impl Remote {
@@ -54,6 +61,7 @@ impl Remote {
             reads: Cell::new(0),
             short_reads: Cell::new(false),
             renames: Cell::new(0),
+            setstats: Cell::new(0),
             denied: RefCell::new(None),
         }
     }
@@ -69,6 +77,7 @@ impl Remote {
                 ),
                 data: bytes.to_vec(),
                 link: String::new(),
+                ids: (0, 0),
             },
         );
     }
@@ -133,8 +142,9 @@ impl RemoteFs for Remote {
             .iter()
             .filter_map(|(key, node)| {
                 let name = key.strip_prefix(&prefix)?;
-                (!name.is_empty() && !name.contains('/'))
-                    .then(|| DirectoryEntry::new(name, node.metadata.clone()))
+                (!name.is_empty() && !name.contains('/')).then(|| {
+                    DirectoryEntry::new(name, node.metadata.clone()).with_ids(Some(node.ids))
+                })
             })
             .collect())
     }
@@ -260,6 +270,7 @@ impl RemoteFs for Remote {
                 metadata: FileMetadata::new(EntryKind::Directory, 0, None, Some(0o755)),
                 data: vec![],
                 link: String::new(),
+                ids: (0, 0),
             },
         );
         Ok(())
@@ -271,6 +282,7 @@ impl RemoteFs for Remote {
                 metadata: FileMetadata::new(EntryKind::Symlink, 0, None, None),
                 data: vec![],
                 link: target.into(),
+                ids: (0, 0),
             },
         );
         Ok(())
@@ -312,19 +324,33 @@ impl RemoteFs for Remote {
             _ => bail!("not a directory"),
         }
     }
-    async fn set_permissions(&self, path: &RemotePath, permissions: u32) -> Result<()> {
+    async fn set_properties(
+        &self,
+        path: &RemotePath,
+        permissions: Option<u32>,
+        ids: Option<(u32, u32)>,
+    ) -> Result<()> {
+        self.setstats.set(self.setstats.get() + 1);
         let mut nodes = self.nodes.borrow_mut();
         let node = nodes
             .get_mut(path.as_str())
             .ok_or_else(|| anyhow::anyhow!("no such file"))?;
-        let m = &node.metadata;
-        node.metadata = FileMetadata::new(
-            m.kind(),
-            m.size(),
-            m.modified(),
-            Some((m.permissions().unwrap_or(0) & !0o7777) | permissions),
-        );
+        if let Some(permissions) = permissions {
+            let m = &node.metadata;
+            node.metadata = FileMetadata::new(
+                m.kind(),
+                m.size(),
+                m.modified(),
+                Some((m.permissions().unwrap_or(0) & !0o7777) | permissions),
+            );
+        }
+        if let Some(ids) = ids {
+            node.ids = ids;
+        }
         Ok(())
+    }
+    async fn ids(&self, path: &RemotePath) -> Result<Option<(u32, u32)>> {
+        Ok(self.nodes.borrow().get(path.as_str()).map(|node| node.ids))
     }
 }
 impl Remote {
@@ -356,6 +382,7 @@ impl Remote {
                 metadata: FileMetadata::new(EntryKind::Directory, 0, None, Some(0o040_000 | mode)),
                 data: vec![],
                 link: String::new(),
+                ids: (0, 0),
             },
         );
     }
@@ -366,11 +393,18 @@ impl Remote {
                 metadata: FileMetadata::new(EntryKind::Symlink, 0, None, Some(0o120_777)),
                 data: vec![],
                 link: target.into(),
+                ids: (0, 0),
             },
         );
     }
     fn mode(&self, path: &str) -> u32 {
         self.nodes.borrow()[path].metadata.permissions().unwrap() & 0o7777
+    }
+    fn ids_of(&self, path: &str) -> (u32, u32) {
+        self.nodes.borrow()[path].ids
+    }
+    fn own(&self, path: &str, ids: (u32, u32)) {
+        self.nodes.borrow_mut().get_mut(path).unwrap().ids = ids;
     }
 }
 struct Answers {
@@ -998,6 +1032,7 @@ fn retrying_an_unreadable_folder_adds_only_its_files_to_the_download() {
                 metadata: FileMetadata::new(EntryKind::Directory, 4096, None, Some(0o040_755)),
                 data: vec![],
                 link: String::new(),
+                ids: (0, 0),
             },
         );
         remote.file("/srv/folder/inside.bin", &[1; 300]);
@@ -1311,9 +1346,10 @@ fn recursive_permissions_skip_links_and_can_keep_directories_searchable() {
         remote.file("/site/index.html", b"i");
         remote.link("/site/outside", "/etc");
         remote.dir("/etc", 0o755);
-        let chmod = |recursive, add_x_to_dirs| RemoteOperation::SetPermissions {
+        let chmod = |recursive, add_x_to_dirs| RemoteOperation::SetProperties {
             paths: vec![remote_path("/site")],
             edit: PermissionEdit::exact(0o644),
+            owner: OwnerEdit::default(),
             recursive,
             add_x_to_dirs,
         };
@@ -1331,6 +1367,86 @@ fn recursive_permissions_skip_links_and_can_keep_directories_searchable() {
             .unwrap();
         assert_eq!(remote.mode("/site"), 0o644);
         assert_eq!(remote.mode("/site/css"), 0o755, "not recursive this time");
+    });
+}
+
+/// The groups this process belongs to, which it may give its own files.
+#[cfg(unix)]
+fn own_groups() -> Vec<u32> {
+    // SAFETY: a first call with a zero length only counts the groups; the
+    // second fills a buffer of that size.
+    unsafe {
+        let count = libc::getgroups(0, std::ptr::null_mut());
+        let mut groups: Vec<libc::gid_t> = vec![0; count.max(0) as usize];
+        let filled = libc::getgroups(count, groups.as_mut_ptr());
+        groups.truncate(filled.max(0) as usize);
+        groups
+    }
+}
+
+#[test]
+fn an_owner_edit_keeps_the_id_left_alone_per_item() {
+    let group = OwnerEdit::new(None, Some(50));
+    assert_eq!(group.apply(Some((0, 0))), Some((0, 50)));
+    assert_eq!(group.apply(Some((501, 20))), Some((501, 50)));
+    assert_eq!(group.apply(Some((501, 50))), None, "nothing to change");
+    assert_eq!(group.apply(None), None, "the owner to keep is unknown");
+    let both = OwnerEdit::new(Some(33), Some(33));
+    assert_eq!(both.apply(None), Some((33, 33)));
+    assert_eq!(OwnerEdit::default().apply(Some((0, 0))), None);
+}
+
+#[test]
+fn a_change_of_group_walks_the_tree_from_its_listings_and_skips_links() {
+    runtime().block_on(async {
+        let remote = Remote::new();
+        remote.dir("/site", 0o755);
+        remote.dir("/site/css", 0o755);
+        remote.file("/site/css/a.css", b"a");
+        remote.file("/site/index.html", b"i");
+        remote.own("/site/index.html", (501, 20));
+        remote.file("/site/done.txt", b"d");
+        remote.own("/site/done.txt", (0, 33));
+        remote.link("/site/outside", "/etc");
+        remote.dir("/etc", 0o755);
+        let chgrp = |recursive| RemoteOperation::SetProperties {
+            paths: vec![remote_path("/site")],
+            edit: PermissionEdit::new(0, 0),
+            owner: OwnerEdit::new(None, Some(33)),
+            recursive,
+            add_x_to_dirs: false,
+        };
+        super::operations::run(&remote, &chgrp(false))
+            .await
+            .unwrap();
+        assert_eq!(remote.ids_of("/site"), (0, 33));
+        assert_eq!(remote.ids_of("/site/css"), (0, 0), "not recursive");
+        super::operations::run(&remote, &chgrp(true)).await.unwrap();
+        assert_eq!(remote.ids_of("/site/css"), (0, 33));
+        assert_eq!(remote.ids_of("/site/css/a.css"), (0, 33));
+        assert_eq!(remote.ids_of("/site/index.html"), (501, 33), "owner kept");
+        assert_eq!(remote.ids_of("/site/outside"), (0, 0), "links are skipped");
+        assert_eq!(remote.ids_of("/etc"), (0, 0), "and never followed");
+        // css, a.css and index.html; /site and done.txt had the group already.
+        assert_eq!(remote.setstats.get(), 1 + 3);
+
+        // Owner and permissions together go in one request per item.
+        remote.setstats.set(0);
+        super::operations::run(
+            &remote,
+            &RemoteOperation::SetProperties {
+                paths: vec![remote_path("/site/index.html")],
+                edit: PermissionEdit::exact(0o600),
+                owner: OwnerEdit::new(Some(0), None),
+                recursive: false,
+                add_x_to_dirs: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(remote.ids_of("/site/index.html"), (0, 33));
+        assert_eq!(remote.mode("/site/index.html"), 0o600);
+        assert_eq!(remote.setstats.get(), 1);
     });
 }
 
@@ -1391,6 +1507,110 @@ fn rename_and_create_refuse_existing_names() {
         .await
         .unwrap();
         assert_eq!(remote.bytes("/new/empty.txt"), b"");
+    });
+}
+
+#[test]
+fn a_link_is_made_where_no_item_is() {
+    runtime().block_on(async {
+        let remote = Remote::new();
+        remote.file("/a", b"a");
+        let link = |path: &str| RemoteOperation::CreateSymlink {
+            path: remote_path(path),
+            target: "a".into(),
+        };
+        let error = super::operations::run(&remote, &link("/a"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SftpError>(),
+            Some(&SftpError::Exists { name: "a".into() })
+        );
+        assert_eq!(remote.bytes("/a"), b"a");
+        super::operations::run(&remote, &link("/to-a"))
+            .await
+            .unwrap();
+        assert_eq!(remote.nodes.borrow()["/to-a"].link, "a");
+    });
+}
+
+#[test]
+fn moving_needs_a_folder_and_stops_at_a_name_there_already() {
+    runtime().block_on(async {
+        let remote = Remote::new();
+        remote.dir("/in", 0o755);
+        remote.file("/a", b"a");
+        remote.file("/b", b"b");
+        remote.file("/in/b", b"old");
+        let moving = |into: &str| RemoteOperation::Move {
+            paths: vec![remote_path("/a"), remote_path("/b")],
+            into: remote_path(into),
+        };
+        for (into, expected) in [
+            (
+                "/missing",
+                SftpError::RemoteFolderMissing {
+                    path: "/missing".into(),
+                },
+            ),
+            ("/a", SftpError::NotAFolder { path: "/a".into() }),
+        ] {
+            let error = super::operations::run(&remote, &moving(into))
+                .await
+                .unwrap_err();
+            assert_eq!(error.downcast_ref::<SftpError>(), Some(&expected));
+        }
+        assert_eq!(remote.bytes("/a"), b"a", "nothing moved");
+        // The first moves; the second's name is taken, and nothing
+        // replaces the item there.
+        let error = super::operations::run(&remote, &moving("/in"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SftpError>(),
+            Some(&SftpError::Exists { name: "b".into() })
+        );
+        assert_eq!(remote.bytes("/in/a"), b"a");
+        assert!(!remote.nodes.borrow().contains_key("/a"));
+        assert_eq!(remote.bytes("/b"), b"b");
+        assert_eq!(remote.bytes("/in/b"), b"old");
+    });
+}
+
+#[test]
+fn create_directories_makes_the_missing_ones_above_and_stops_at_a_file() {
+    runtime().block_on(async {
+        let remote = Remote::new();
+        remote.dir("/srv", 0o755);
+        remote.file("/srv/file", b"x");
+        let create = |path: &str| RemoteOperation::CreateDirectories {
+            path: remote_path(path),
+        };
+        super::operations::run(&remote, &create("/srv/site/assets/css"))
+            .await
+            .unwrap();
+        for dir in ["/srv/site", "/srv/site/assets", "/srv/site/assets/css"] {
+            assert_eq!(
+                remote.nodes.borrow()[dir].metadata.kind(),
+                EntryKind::Directory,
+                "{dir}"
+            );
+        }
+        // Already there: nothing to do.
+        super::operations::run(&remote, &create("/srv/site"))
+            .await
+            .unwrap();
+        // A file where a folder should be.
+        let error = super::operations::run(&remote, &create("/srv/file/sub"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SftpError>(),
+            Some(&SftpError::NotAFolder {
+                path: "/srv/file".into()
+            })
+        );
+        assert!(!remote.nodes.borrow().contains_key("/srv/file/sub"));
     });
 }
 
@@ -1773,6 +1993,16 @@ fn openssh_protocol_downloads_lists_owners_and_changes_files_without_following_l
         if !user.is_empty() {
             assert_eq!(entry("文件.bin").owner(), Some(user.as_str()));
         }
+        let local_ids = |p: &Path| {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = std::fs::symlink_metadata(p).unwrap();
+            (metadata.uid(), metadata.gid())
+        };
+        assert_eq!(
+            entry("文件.bin").ids(),
+            Some(local_ids(&tree.join("文件.bin"))),
+            "the numeric owner and group are kept beside the names"
+        );
         assert_eq!(entry("外部").target_kind(), Some(EntryKind::Directory));
         assert_eq!(entry("链接").target_kind(), Some(EntryKind::File));
 
@@ -1812,9 +2042,10 @@ fn openssh_protocol_downloads_lists_owners_and_changes_files_without_following_l
         let keep_mode = mode(&served.join("keep"));
         super::operations::run(
             &client,
-            &RemoteOperation::SetPermissions {
+            &RemoteOperation::SetProperties {
                 paths: vec![path("树")],
                 edit: PermissionEdit::exact(0o640),
+                owner: OwnerEdit::default(),
                 recursive: true,
                 add_x_to_dirs: true,
             },
@@ -1827,6 +2058,26 @@ fn openssh_protocol_downloads_lists_owners_and_changes_files_without_following_l
             mode(&served.join("keep")),
             keep_mode,
             "a linked directory is not followed"
+        );
+        // A change of group to another group of this user, which needs no
+        // root: the request carries both ids, the owner as it was.
+        let (uid, gid) = local_ids(&tree.join("文件.bin"));
+        let other = own_groups().into_iter().find(|group| *group != gid);
+        super::operations::run(
+            &client,
+            &RemoteOperation::SetProperties {
+                paths: vec![path("树/文件.bin")],
+                edit: PermissionEdit::new(0, 0),
+                owner: OwnerEdit::new(None, Some(other.unwrap_or(gid))),
+                recursive: false,
+                add_x_to_dirs: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            local_ids(&tree.join("文件.bin")),
+            (uid, other.unwrap_or(gid))
         );
         super::operations::run(
             &client,
@@ -1847,6 +2098,42 @@ fn openssh_protocol_downloads_lists_owners_and_changes_files_without_following_l
         .await
         .unwrap();
         assert_eq!(std::fs::read(tree.join("空目录/新文件.txt")).unwrap(), b"");
+        // A link points where it was told to, though OpenSSH takes the two
+        // paths of the request the other way round; resolving it gives the
+        // file it names.
+        super::operations::run(
+            &client,
+            &RemoteOperation::CreateSymlink {
+                path: path("树/指向"),
+                target: "改名.bin".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_link(tree.join("指向")).unwrap(),
+            Path::new("改名.bin")
+        );
+        assert_eq!(
+            client.canonicalize(&path("树/指向")).await.unwrap(),
+            path("树/改名.bin")
+        );
+        // Moving keeps the names, a link moving as a link.
+        super::operations::run(
+            &client,
+            &RemoteOperation::Move {
+                paths: vec![path("树/改名.bin"), path("树/指向")],
+                into: path("树/空目录"),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(tree.join("空目录/改名.bin")).unwrap(), data);
+        assert_eq!(
+            std::fs::read_link(tree.join("空目录/指向")).unwrap(),
+            Path::new("改名.bin")
+        );
+        assert!(!tree.join("改名.bin").exists());
         super::operations::run(
             &client,
             &RemoteOperation::Delete {
@@ -2193,7 +2480,7 @@ fn openssh_protocol_edits_in_place_through_links_keeping_mode_and_hard_links() {
         let file = read_text(&client, &link).await.unwrap();
         assert_eq!(file.text(), "line one\nline two\n");
         assert!(file.format().crlf());
-        let bytes = file.format().encode("short\n");
+        let bytes = file.format().encode("short\n").unwrap();
         let stamp = write_in_place(&client, &link, bytes, Some(file.stamp()))
             .await
             .unwrap();
@@ -2256,6 +2543,169 @@ fn a_binary_file_is_read_whole_for_a_preview_within_its_limit() {
             ReadFailure::from_error(error, |why| why),
             ReadFailure::TooLarge(300_000)
         );
+    });
+}
+
+#[test]
+fn a_file_is_copied_here_whole_and_in_order_for_a_program_to_open() {
+    runtime().block_on(async {
+        let temp = tempfile::tempdir().unwrap();
+        let remote = Remote::new();
+        // Binary, and larger than the editor or a preview takes.
+        let bytes: Vec<u8> = (0..(EDIT_LIMIT as u32 + 300_000))
+            .map(|i| (i % 253) as u8)
+            .collect();
+        remote.file("/srv/report.docx", &bytes);
+        remote.link("/srv/latest.docx", "/srv/report.docx");
+        remote.short_reads.set(true);
+        let local = temp.path().join("latest.docx");
+        let stamp = fetch_to_file(&remote, &remote_path("/srv/latest.docx"), &local)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&local).unwrap(), bytes);
+        assert_eq!(
+            stamp,
+            FileStamp::of(&remote.nodes.borrow()["/srv/report.docx"].metadata)
+        );
+
+        // An empty file is copied too, over what was there.
+        remote.file("/srv/empty.txt", b"");
+        std::fs::write(&local, b"left over").unwrap();
+        fetch_to_file(&remote, &remote_path("/srv/empty.txt"), &local)
+            .await
+            .unwrap();
+        assert!(std::fs::read(&local).unwrap().is_empty());
+
+        remote.dir("/srv/folder", 0o755);
+        let refusal = |path: &'static str| {
+            let (remote, local) = (&remote, local.clone());
+            async move {
+                let error = fetch_to_file(remote, &remote_path(path), &local)
+                    .await
+                    .unwrap_err();
+                ReadFailure::from_error(error, |why| why)
+            }
+        };
+        assert_eq!(refusal("/srv/folder").await, ReadFailure::NotFile);
+        assert!(matches!(
+            refusal("/srv/missing").await,
+            ReadFailure::Failed(_)
+        ));
+    });
+}
+
+#[test]
+fn a_copy_here_is_written_back_in_place_unless_the_file_changed_since() {
+    runtime().block_on(async {
+        let temp = tempfile::tempdir().unwrap();
+        let remote = Remote::new();
+        remote.file("/etc/app.conf", b"old\n");
+        let path = remote_path("/etc/app.conf");
+        let local = temp.path().join("app.conf");
+        let stamp = fetch_to_file(&remote, &path, &local).await.unwrap();
+
+        // The program saved its copy: a long one, in parallel chunks.
+        let saved: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8 + 1).collect();
+        std::fs::write(&local, &saved).unwrap();
+        let stamp = write_file_in_place(&remote, &path, &local, Some(stamp))
+            .await
+            .unwrap();
+        assert_eq!(remote.bytes("/etc/app.conf"), saved);
+        assert_eq!(stamp.size(), saved.len() as u64);
+        assert_eq!(remote.renames.get(), 0);
+        let metadata = remote.nodes.borrow()["/etc/app.conf"].metadata.clone();
+        assert_eq!(metadata.permissions(), Some(0o640));
+        assert!(remote.max_in_flight.get() > 1);
+
+        // Someone else wrote it since: nothing is written.
+        remote.file("/etc/app.conf", b"theirs\n");
+        std::fs::write(&local, b"mine\n").unwrap();
+        let error = write_file_in_place(&remote, &path, &local, Some(stamp))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            SaveFailure::from_error(error, |why| why),
+            SaveFailure::Changed
+        );
+        assert_eq!(remote.bytes("/etc/app.conf"), b"theirs\n");
+        // Overwritten anyway.
+        write_file_in_place(&remote, &path, &local, None)
+            .await
+            .unwrap();
+        assert_eq!(remote.bytes("/etc/app.conf"), b"mine\n");
+
+        // A copy that is gone fails before the server's file is touched.
+        let error = write_file_in_place(&remote, &path, &temp.path().join("gone"), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            SaveFailure::from_error(error, |why| why),
+            SaveFailure::Failed(_)
+        ));
+        assert_eq!(remote.bytes("/etc/app.conf"), b"mine\n");
+
+        // Cut short after the truncation.
+        std::fs::write(&local, vec![b'b'; 200_000]).unwrap();
+        remote.writes.set(0);
+        remote.fault.set(Some(Fault::Write(2)));
+        let error = write_file_in_place(&remote, &path, &local, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            SaveFailure::from_error(error, |why| why),
+            SaveFailure::Interrupted(_)
+        ));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn openssh_protocol_copies_a_file_here_and_writes_it_back_keeping_its_links() {
+    runtime().block_on(async {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let served = temp.path().join("remote");
+        std::fs::create_dir(&served).unwrap();
+        let real = served.join("报告.docx");
+        let bytes: Vec<u8> = (0..150_000u32).map(|i| (i % 256) as u8).collect();
+        std::fs::write(&real, &bytes).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink("报告.docx", served.join("链接.docx")).unwrap();
+        std::fs::hard_link(&real, served.join("硬链接.docx")).unwrap();
+        let (client, mut process) = super::client::SftpClient::local_test_server(&served)
+            .await
+            .unwrap();
+        let base = client
+            .canonicalize(&RemotePath::new(".").unwrap())
+            .await
+            .unwrap();
+        let link = base.join("链接.docx").unwrap();
+
+        let copy = temp.path().join("链接.docx");
+        let stamp = fetch_to_file(&client, &link, &copy).await.unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+        std::fs::write(&copy, b"saved by the program").unwrap();
+        write_file_in_place(&client, &link, &copy, Some(stamp))
+            .await
+            .unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(served.join("链接.docx"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), b"saved by the program");
+        assert_eq!(
+            std::fs::read(served.join("硬链接.docx")).unwrap(),
+            b"saved by the program"
+        );
+        assert_eq!(
+            std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        drop(client);
+        let _ = process.kill().await;
     });
 }
 
@@ -2392,4 +2842,42 @@ fn a_sync_with_delete_removes_what_is_not_here_and_nothing_it_cannot_see() {
         assert_eq!((progress.deleted(), progress.failed()), (3, 1));
         assert_eq!(progress.total(), total + 1);
     });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_start_of_a_text_file_is_read_with_its_size() {
+    let served = tempfile::tempdir().unwrap();
+    std::fs::write(served.path().join("notes.txt"), "line one\nline two\n").unwrap();
+    std::fs::write(served.path().join("binary.bin"), b"\x7fELF\x00\x01").unwrap();
+    let Ok((client, mut process)) =
+        super::client::SftpClient::local_test_server(served.path()).await
+    else {
+        eprintln!("skipped: no sftp-server here");
+        return;
+    };
+    let start = super::edit::read_start(&client, "notes.txt", 8)
+        .await
+        .unwrap();
+    assert_eq!(start.bytes, b"line one");
+    assert_eq!(start.size, 18);
+    let whole = super::edit::read_start(&client, "~/notes.txt", 1024)
+        .await
+        .unwrap();
+    assert_eq!(whole.bytes.len(), 18);
+    let binary = super::edit::read_start(&client, "binary.bin", 1024)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        super::ReadFailure::<super::Reason>::from_error(binary, |why| why),
+        super::ReadFailure::NotText
+    ));
+    let folder = super::edit::read_start(&client, "~", 1024)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        super::ReadFailure::<super::Reason>::from_error(folder, |why| why),
+        super::ReadFailure::NotFile
+    ));
+    let _ = process.kill().await;
 }

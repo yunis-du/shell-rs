@@ -1,21 +1,29 @@
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::*;
 
-use crate::explorer::{FileIconStyle, FileSizeFormat, ShowHiddenFiles};
+use crate::app::SystemTitleBar;
+use crate::explorer::{
+    ExternalEditor, FileIconStyle, FileSizeFormat, LocalFolders, QueueHeights, SftpPaneLayout,
+    ShowHiddenFiles,
+};
+use crate::host::ShowHostDetails;
 use crate::i18n::UiLocale;
 use crate::terminal::{
-    TerminalColors, TerminalFont, TerminalHighlights, TerminalInteraction, is_font_installed,
+    BackgroundImage, TerminalBackground, TerminalColors, TerminalFont, TerminalHighlights,
+    TerminalInteraction, is_font_installed,
 };
 
 use super::AppSettings;
 use super::app_theme::{ui_theme, ui_theme_name};
+use super::compact::CompactMode;
 
 /// Bring the window in line with the settings: the theme chosen for the
-/// appearance, in the app and its terminals, the interface's font size, the
-/// locale, the terminal font,
+/// appearance, in the app and its terminals, and the terminals' background
+/// picture for it, the interface's font size, who draws the window frames,
+/// the locale, the terminal font,
 /// mouse and highlight rules, the keyboard shortcuts, the SFTP size format and
-/// icons, how many files SFTP moves at once, and whether it shows hidden
-/// files.
+/// icons, how many files SFTP moves at once, whether it shows hidden files,
+/// and whether the host tree shows its hosts' details.
 /// Does nothing where they already agree, so it can run on every settings
 /// change and every change of the system appearance.
 pub fn apply(settings: AppSettings, window: &mut Window, cx: &mut App) {
@@ -45,9 +53,40 @@ pub fn apply(settings: AppSettings, window: &mut Window, cx: &mut App) {
         window.refresh();
     }
 
+    // 紧凑模式: the bars and docks read this global when they render. The
+    // workspace resizes the sidebars on the same settings change.
+    let compact = CompactMode(settings.interface.compact_mode);
+    if cx.try_global::<CompactMode>() != Some(&compact) {
+        cx.set_global(compact);
+        window.refresh();
+    }
+
+    // 使用系统标题栏: the open windows ask the desktop again. The first time
+    // round the main window has just opened with the choice.
+    let title_bar = SystemTitleBar(settings.interface.system_title_bar);
+    let current = cx.try_global::<SystemTitleBar>().copied();
+    if current != Some(title_bar) {
+        cx.set_global(title_bar);
+        if current.is_some() {
+            title_bar.request(window, cx);
+        }
+    }
+
     let colors = TerminalColors::new(chosen);
     if cx.try_global::<TerminalColors>() != Some(&colors) {
         cx.set_global(colors);
+        window.refresh();
+    }
+
+    // The appearance's own picture, so it changes with the theme.
+    let picture = settings.terminal_background.for_mode(mode);
+    let background = TerminalBackground::new(
+        picture
+            .shown()
+            .map(|image| BackgroundImage::new(image, picture.opacity)),
+    );
+    if cx.try_global::<TerminalBackground>() != Some(&background) {
+        cx.set_global(background);
         window.refresh();
     }
 
@@ -112,11 +151,37 @@ pub fn apply(settings: AppSettings, window: &mut Window, cx: &mut App) {
         window.refresh();
     }
 
+    if cx.try_global::<SftpPaneLayout>() != Some(&settings.sftp_pane_layout) {
+        cx.set_global(settings.sftp_pane_layout);
+        window.refresh();
+    }
+
     // For the SFTP worker threads, which have no app to look in.
     crate::sftp::set_parallel_transfers(settings.transfers.parallel);
 
     // The SFTP lists observe it and list their rows again.
     if cx.try_global::<ShowHiddenFiles>() != Some(&settings.show_hidden) {
         cx.set_global(settings.show_hidden);
+    }
+
+    // Read when a file list's menu opens and when the command runs.
+    if cx.try_global::<ExternalEditor>() != Some(&settings.external_editor) {
+        cx.set_global(settings.external_editor.clone());
+    }
+
+    // Read when an SFTP tab opens and when it asks where to download to.
+    if cx.try_global::<LocalFolders>() != Some(&settings.local_folders) {
+        cx.set_global(settings.local_folders.clone());
+    }
+
+    // Read when a transfer queue first shows.
+    if cx.try_global::<QueueHeights>() != Some(&settings.queue_heights) {
+        cx.set_global(settings.queue_heights);
+    }
+
+    // The host tree observes it and lays its rows out again.
+    let host_details = ShowHostDetails(settings.host_details);
+    if cx.try_global::<ShowHostDetails>() != Some(&host_details) {
+        cx.set_global(host_details);
     }
 }

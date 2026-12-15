@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::component::{Icon, IconName, Placement};
+use gpui_kit::component::{Icon, Placement};
 use gpui_kit::*;
 use shellrs_sync::DeviceId;
 
@@ -15,14 +15,17 @@ use crate::{
     editor::EditorId,
     explorer::{ExplorerId, FileSizeFormat, PaneSide},
     host::{
-        CredentialId, ForwardId, GroupId, HostId, HostNode, NodeDrop, SavedTerminalId,
-        SnippetCategoryId, SnippetDrop, SnippetId, SnippetNode, TerminalDrop, TerminalGroupId,
-        TerminalNode,
+        AiProviderId, CredentialId, ForwardId, GroupId, HostId, HostNode, NodeDrop,
+        SavedTerminalId, SnippetCategoryId, SnippetDrop, SnippetId, SnippetNode, TerminalDrop,
+        TerminalGroupId, TerminalNode,
     },
     kubernetes::KubernetesCommand,
     monitor::MonitorDetail,
+    network::ProxyMode,
     processes::ProcessSort,
     services::ServiceCommand,
+    settings::{AssistantApproval, AssistantRunIn, StatusGroupFilter},
+    status::{ContainerOrder, ProcessOrder, StatusRing},
     terminal::{LocalTerminalId, RemoteTerminalId},
 };
 
@@ -44,6 +47,18 @@ gpui_kit::actions!(
         ImportSshConfig,
         /// Open the import dialog for the hosts `~/.ssh/known_hosts` names.
         ImportKnownHosts,
+        /// Open the import dialog for Tabby's profiles.
+        ImportTabby,
+        /// Open the import dialog for Xshell's sessions.
+        ImportXshell,
+        /// Open the import dialog for MobaXterm's sessions.
+        ImportMobaXterm,
+        /// Open the import dialog for SecureCRT's sessions.
+        ImportSecureCrt,
+        /// Open the import dialog for an electerm export's bookmarks.
+        ImportElecterm,
+        /// Save every saved SSH host as an OpenSSH config file.
+        ExportSshConfig,
         /// Open a new local login-shell terminal.
         NewLocalTerminal,
         /// Open another terminal to the right of the focused terminal.
@@ -83,6 +98,39 @@ gpui_kit::actions!(
         /// Clear the active terminal's screen and scrollback, keeping the
         /// prompt line.
         ClearTerminal,
+        /// A page up the active terminal's scrollback, or the key for the
+        /// program in a full-screen one.
+        ScrollTerminalPageUp,
+        /// A page down the active terminal's scrollback, as
+        /// `ScrollTerminalPageUp`.
+        ScrollTerminalPageDown,
+        /// 录制当前终端…: choose the file for a recording of the active
+        /// terminal, and start it.
+        RecordTerminal,
+        /// 停止录制当前终端: the active terminal's recording ends, its file
+        /// whole.
+        StopRecordingTerminal,
+        /// 用 XMODEM 发送…: choose a file for the XMODEM receiver the
+        /// active terminal's other end runs, and send it (issue #108).
+        SendWithXmodem,
+        /// 用 YMODEM 发送…: choose files for the YMODEM receiver the active
+        /// terminal's other end runs, and send them.
+        SendWithYmodem,
+        /// 用 XMODEM 接收…: choose the file for what the XMODEM sender the
+        /// active terminal's other end runs sends, and receive it.
+        ReceiveWithXmodem,
+        /// 用 YMODEM 接收…: choose the folder for what the YMODEM sender the
+        /// active terminal's other end runs sends, and receive it.
+        ReceiveWithYmodem,
+        /// 复制会话 for the remote terminal in front, from the keyboard.
+        DuplicateFrontTerminal,
+        /// 打开 SFTP on the host of the SSH terminal in front.
+        OpenFrontTerminalSftp,
+        /// 重新连接 the remote terminal in front, connected or not.
+        ReconnectFrontTerminal,
+        /// Turn 同步浏览 on or off in the SFTP tab in front, from the
+        /// keyboard.
+        ToggleFrontSyncBrowsing,
         /// Show or hide the left dock, whichever list it is showing.
         ToggleHostPanel,
         /// Show or hide the right sidebar, whichever tool it is showing.
@@ -120,11 +168,27 @@ gpui_kit::actions!(
         RefreshServices,
         /// Read the Docker of the SSH terminal's host again.
         RefreshDocker,
-        /// Read the bash history of the SSH terminal's host again.
+        /// Read the command history of the SSH terminal's host again.
         RefreshHistory,
         /// Read the GPUs and NPUs of the SSH terminal's host again, and go
         /// on reading them after a failure stopped it.
         RefreshGpu,
+        /// 应用 › 网络: open 代理服务器.
+        EditProxyServer,
+        /// AI 助手: open 新建模型服务.
+        NewAiProvider,
+        /// AI 助手: open 设置 › AI 助手, where it is set up and turned on.
+        OpenAssistantSettings,
+        /// AI 助手: send what the panel's composer holds.
+        SendAssistantMessage,
+        /// AI 助手: stop the turn going on and the commands it runs.
+        StopAssistant,
+        /// AI 助手: go on after a limit stopped the turn.
+        ContinueAssistant,
+        /// AI 助手: start a new conversation beside the terminal in front.
+        NewAssistantConversation,
+        /// Ask first, then delete every conversation of AI 助手.
+        DeleteAllAssistantConversations,
         /// 全部展开 in GPU/NPU, or 全部收起 when every device is unfolded.
         ToggleAllGpuDevices,
         /// Read the tmux sessions of the SSH terminal's host again.
@@ -143,10 +207,12 @@ gpui_kit::actions!(
         NewSnippetCategory,
         /// Open the new-group dialog of 项目.
         NewTerminalGroup,
-        /// Show the host list in the left dock.
-        ShowHosts,
-        /// Show the port-forwarding list in the left dock.
-        ShowForwards,
+        /// Show the host list in the left dock, or hide the dock when the
+        /// host list is what it shows (issue #170).
+        ToggleHostList,
+        /// Show the port-forwarding list in the left dock, or hide the dock
+        /// when that list is what it shows.
+        ToggleForwardList,
         /// Open the new-forward dialog.
         NewForward,
         /// Start the forward selected in the forward list, or stop it if it
@@ -156,8 +222,9 @@ gpui_kit::actions!(
         SelectPreviousForward,
         /// Move the forward list's selection to the row below.
         SelectNextForward,
-        /// Show the credential list in the left dock.
-        ShowCredentials,
+        /// Show the credential list in the left dock, or hide the dock when
+        /// that list is what it shows.
+        ToggleCredentialList,
         /// Open the new-credential dialog.
         NewCredential,
         /// Open the new-credential dialog at a key it generates.
@@ -171,11 +238,21 @@ gpui_kit::actions!(
         SelectNextCredential,
         /// Switch between the light and dark theme.
         ToggleTheme,
-        /// Move keyboard focus to the search field of the list the left dock
-        /// is showing.
-        FocusSearch,
         /// Connect the host selected in the focused host list.
         ConnectSelected,
+        /// Show or hide 主机详情 in the host tree: each host's address and
+        /// notes under its name.
+        ToggleHostDetails,
+        /// Move the host tree's selection to the row above, the last row
+        /// above the first.
+        SelectPreviousHostRow,
+        /// Move the host tree's selection to the row below, the first row
+        /// below the last.
+        SelectNextHostRow,
+        /// Fold away the group selected in the host tree.
+        CollapseSelectedGroup,
+        /// Unfold the group selected in the host tree.
+        ExpandSelectedGroup,
         /// Expand every group in the host tree.
         ExpandAllGroups,
         /// Collapse every group in the host tree.
@@ -190,6 +267,20 @@ gpui_kit::actions!(
         PreviousTab,
         /// Open the settings tab, or bring it forward if it is already open.
         OpenSettings,
+        /// Open 状态, or bring it forward if it is already open: a card for
+        /// each host chosen to be watched (issue #220).
+        OpenStatus,
+        /// Close 状态; its connections end.
+        CloseStatus,
+        /// 状态: open 选择主机, where the hosts it shows are picked.
+        ChooseStatusHosts,
+        /// 状态: back from a host's details to the cards.
+        CloseStatusDetails,
+        /// 状态: from a host's details to the previous host's, as the cards
+        /// are ordered under the tab chosen.
+        ShowPreviousStatusHost,
+        /// 状态: from a host's details to the next host's.
+        ShowNextStatusHost,
         /// Set the application password.
         EnableAppLock,
         /// Change the application password after verifying the current one.
@@ -252,6 +343,12 @@ gpui_kit::actions!(
         /// 开启同步 › 连接 S3…: name the bucket and its keys, then make sync
         /// there or join it.
         SetUpS3Sync,
+        /// 开启同步 › 输入配置码…: paste the setup code another device shows
+        /// and type the sync password, then join the sync it is of.
+        SetUpSyncWithCode,
+        /// Open 同步配置码: this sync's setup code, as a QR code and as text
+        /// to copy, for another device to join with.
+        ShowSyncSetupCode,
         /// Sign in anew to the WebDAV server or bucket sync goes through.
         ChangeSyncLogin,
         /// Run a round of sync now.
@@ -266,6 +363,14 @@ gpui_kit::actions!(
     ]
 );
 
+/// One model of a model service: the service by its public id, and the
+/// model by its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiModelChoice {
+    pub provider: String,
+    pub model: String,
+}
+
 /// Commands that carry the id of what they act on.
 macro_rules! id_actions {
     ($($(#[$doc:meta])* $name:ident($id:ty);)*) => {
@@ -279,12 +384,48 @@ macro_rules! id_actions {
 }
 
 id_actions! {
+    /// Open the edit dialog of a model service.
+    EditAiProvider(AiProviderId);
+    /// Ask first, then delete a model service and its key.
+    DeleteAiProvider(AiProviderId);
+    /// Make a model the one new conversations use.
+    SetDefaultAiModel(AiModelChoice);
+    /// Use a model in the conversation in front.
+    UseAiModel(AiModelChoice);
+    /// 应用 › 网络 › 代理; 手动设置 asks for the server first when there is
+    /// none.
+    SetProxyMode(ProxyMode);
+    /// 批准方式 in the settings; asks first before full access.
+    SetAssistantApproval(AssistantApproval);
+    /// 批准方式 of the conversation in front; asks first before full access.
+    SetConversationApproval(AssistantApproval);
+    /// 执行方式 of the conversation in front.
+    SetConversationRunIn(AssistantRunIn);
+    /// Open a saved conversation, by its public id, beside the terminal in
+    /// front.
+    OpenAssistantConversation(String);
+    /// Ask first, then delete a saved conversation, by its public id.
+    DeleteAssistantConversation(String);
+    /// Turn a call down.
+    DenyAssistantCall(String);
+    /// Put a command the assistant asks to run into the terminal instead.
+    InsertAssistantCall(String);
+    /// Show or hide what a call read or printed.
+    ToggleAssistantCallDetails(String);
+    /// Ask first, then open a link of the assistant's answer.
+    OpenAssistantLink(String);
+    /// Copy text of the assistant's conversation: what is selected in it,
+    /// a message or a command.
+    CopyAssistantText(String);
     /// Open a new terminal connection for a host.
     ConnectHost(HostId);
     /// Open a new SFTP tab for a host, like a new terminal connection.
     OpenExplorer(HostId);
     /// Open the edit-host dialog for a host.
     EditHost(HostId);
+    /// 在主机列表中定位: show the host list with a host's row selected,
+    /// the groups above it unfolded (issue #135).
+    RevealHost(HostId);
     /// Duplicate a host in the same group.
     DuplicateHost(HostId);
     /// Ask for confirmation, then delete a host.
@@ -296,6 +437,47 @@ id_actions! {
     /// name the machine by.
     CopyHostId(HostId);
 
+    /// Open a terminal connection for each of several hosts; many are
+    /// asked about first.
+    ConnectHosts(Vec<HostId>);
+    /// Copy several hosts' addresses to the clipboard, one a line.
+    CopyHostAddresses(Vec<HostId>);
+    /// Copy several hosts' public ids to the clipboard, one a line.
+    CopyHostIds(Vec<HostId>);
+    /// Ask once, then delete several hosts.
+    DeleteHosts(Vec<HostId>);
+    /// 在状态页显示: put hosts on 状态, and open it.
+    ShowHostsOnStatus(Vec<HostId>);
+    /// 不在状态页显示: take hosts off 状态.
+    RemoveHostsFromStatus(Vec<HostId>);
+
+    /// 状态: show a host's details in place of the cards.
+    ShowStatusDetails(HostId);
+    /// 状态: show a host's details at its GPUs or NPUs.
+    ShowStatusGpu(HostId);
+    /// 状态: show a host's details at its Docker containers.
+    ShowStatusContainers(HostId);
+    /// 状态: open the question logging in to a host asks, a host key to
+    /// trust or a password, which its card only tells of.
+    AnswerStatusPrompt(HostId);
+    /// 状态: connect to a host again, after it failed or a question was
+    /// put away.
+    ReconnectStatusHost(HostId);
+    /// 状态's 打开终端: a terminal of the host, logging in with what its
+    /// card's connection was typed.
+    OpenTerminalFromStatus(HostId);
+    /// 状态's 打开 SFTP, logging in as 打开终端 does.
+    OpenSftpFromStatus(HostId);
+    /// 状态: turn a ring of every card to its other side, CPU to load,
+    /// memory to swap, disk space to how busy the disks are, or back.
+    FlipStatusRing(StatusRing);
+    /// 状态: sort a host's processes by their CPU or their memory.
+    SortStatusProcesses(ProcessOrder);
+    /// 状态: sort a host's containers by their CPU or their memory.
+    SortStatusContainers(ContainerOrder);
+    /// 状态: show every host's cards, or one top-level group's.
+    FilterStatusHosts(StatusGroupFilter);
+
     /// Open a terminal connection for every host in this group's subtree.
     ConnectGroup(GroupId);
     /// Open the new-host dialog with this group pre-selected.
@@ -306,9 +488,15 @@ id_actions! {
     RenameGroup(GroupId);
     /// Ask for confirmation, then delete a group with everything inside it.
     DeleteGroup(GroupId);
+    /// Save the SSH hosts in a group and the groups inside it as an
+    /// OpenSSH config file.
+    ExportGroupSshConfig(GroupId);
 
     /// Close one remote terminal connection and its tab.
     CloseTerminal(RemoteTerminalId);
+    /// Space in a remote terminal whose connection ended: close its tab,
+    /// which 关闭标签前确认 does not ask about.
+    CloseEndedTerminal(RemoteTerminalId);
     /// Reconnect one remote terminal using the host's latest settings.
     ReconnectTerminal(RemoteTerminalId);
     /// Disconnect one remote terminal, keeping its tab to reconnect from.
@@ -317,8 +505,15 @@ id_actions! {
     RenameTerminal(RemoteTerminalId);
     /// Copy an open terminal's connection, tab title and working directory.
     DuplicateTerminal(RemoteTerminalId);
+    /// 打开 SFTP from a terminal tab: a new SFTP tab for its host, which
+    /// logs in with what the terminal was typed and kept rather than ask
+    /// again (issue #156).
+    OpenSftpFromTerminal(RemoteTerminalId);
     /// Hold a serial host's line in the break condition for a moment.
     SendBreak(RemoteTerminalId);
+    /// 允许旧算法 for a remote terminal's host, whose server has nothing
+    /// newer (issue #4), and connect the terminal again.
+    AllowLegacyAlgorithms(RemoteTerminalId);
 
     /// Close a local terminal tab and terminate its child process.
     CloseLocalTerminal(LocalTerminalId);
@@ -327,6 +522,12 @@ id_actions! {
 
     /// Close one SFTP tab.
     CloseExplorer(ExplorerId);
+    /// 打开 SFTP from an SFTP tab: another one for its host, which logs in
+    /// with what this one was typed and kept (issue #156).
+    OpenSftpFromExplorer(ExplorerId);
+    /// 允许旧算法 for an SFTP tab's host, whose server has nothing newer
+    /// (issue #4), and open the tab again in its place.
+    AllowLegacyAlgorithmsInExplorer(ExplorerId);
 
     /// Close one editor tab, asking first when it has unsaved changes.
     CloseEditor(EditorId);
@@ -353,6 +554,12 @@ id_actions! {
     /// Show the tab at a position, from 1, in the current tab's group; 9 is
     /// the last, as in browsers.
     SwitchToTab(usize);
+    /// Show one center tab, in whichever group holds it: an item of the
+    /// list of tabs that do not fit their tab bar (#210).
+    ShowTab(CenterTab);
+    /// Open 连接日志 of a remote terminal's or SFTP tab: what its
+    /// connections told on their way (issue #212).
+    ShowConnectionLog(CenterTab);
 
     /// Show a tool in the right sidebar, or hide the sidebar if it is
     /// already showing that tool.
@@ -390,6 +597,10 @@ id_actions! {
     ToggleDockerProject(String);
     /// Copy a command of 历史命令 or 命令片段 to the clipboard.
     CopyCommand(String);
+    /// Read this one of its history files (`~/.zhistory`) in 历史命令 of
+    /// the host of the SSH terminal the right sidebar works on, from now
+    /// on: the host keeps it.
+    ChooseHistoryFile(String);
     /// Open the new-snippet dialog with this category picked.
     NewSnippetIn(SnippetCategoryId);
     /// Open the edit-snippet dialog.
@@ -451,6 +662,13 @@ id_actions! {
     DeleteCredential(CredentialId);
 }
 
+/// Open what a promotion on the start page links to, in the browser.
+#[derive(Action, Clone, PartialEq, Eq)]
+#[action(namespace = shellrs, no_json)]
+pub struct OpenPromotion {
+    pub url: SharedString,
+}
+
 /// Move a host-tree row by dropping it beside a peer or into a group.
 #[derive(Action, Clone, PartialEq, Eq)]
 #[action(namespace = shellrs, no_json)]
@@ -484,6 +702,15 @@ pub struct MoveTerminalNode {
 pub struct EndProcess {
     pub pid: u32,
     pub force: bool,
+}
+
+/// Run a call the assistant asks about; with `remember`, the same call is
+/// not asked about again in the conversation.
+#[derive(Action, Clone, PartialEq, Eq)]
+#[action(namespace = shellrs, no_json)]
+pub struct RunAssistantCall {
+    pub id: String,
+    pub remember: bool,
 }
 
 /// Start, stop or restart a service of the host of the SSH terminal in
@@ -558,6 +785,8 @@ pub enum CenterTab {
     /// There is at most one settings tab.
     Settings,
     Editor(EditorId),
+    /// 状态; there is at most one.
+    Status,
 }
 
 /// Reveal a terminal tab under an ongoing pane drag.
@@ -608,6 +837,8 @@ pub enum ToolKind {
     Snippets,
     History,
     Files,
+    /// AI 助手, beside SSH terminals.
+    Assistant,
     Tmux,
     Docker,
     Kubernetes,
@@ -621,10 +852,11 @@ pub enum ToolKind {
 }
 
 impl ToolKind {
-    pub const ALL: [ToolKind; 12] = [
+    pub const ALL: [ToolKind; 13] = [
         ToolKind::Snippets,
         ToolKind::History,
         ToolKind::Files,
+        ToolKind::Assistant,
         ToolKind::Tmux,
         ToolKind::Docker,
         ToolKind::Kubernetes,
@@ -644,6 +876,7 @@ impl ToolKind {
             ToolKind::Snippets => "snippets",
             ToolKind::History => "history",
             ToolKind::Files => "files",
+            ToolKind::Assistant => "assistant",
             ToolKind::Tmux => "tmux",
             ToolKind::Docker => "docker",
             ToolKind::Kubernetes => "kubernetes",
@@ -673,6 +906,7 @@ impl ToolKind {
             ToolKind::Snippets => t!("tools.kind.snippets"),
             ToolKind::History => t!("tools.kind.history"),
             ToolKind::Files => t!("tools.kind.files"),
+            ToolKind::Assistant => t!("tools.kind.assistant"),
             ToolKind::Tmux => "tmux".into(),
             ToolKind::Docker => "Docker".into(),
             ToolKind::Kubernetes => "Kubernetes".into(),
@@ -688,13 +922,19 @@ impl ToolKind {
     /// Lucide glyphs, but for Docker, which goes by its whale: a box said
     /// nothing about Docker.
     pub fn icon(self) -> Icon {
-        Icon::new(match self {
+        Icon::default().path(self.icon_path())
+    }
+
+    /// Where [`Self::icon`] is in the app's assets.
+    pub fn icon_path(self) -> SharedString {
+        match self {
             ToolKind::Snippets => CatalogIcon::CodeXml,
             ToolKind::History => CatalogIcon::RotateCcwClock,
             // Not the SFTP button's folder tree, which opens a tab.
-            ToolKind::Files => return Icon::new(IconName::Folder),
+            ToolKind::Files => CatalogIcon::Folder,
+            ToolKind::Assistant => CatalogIcon::BotMessageSquare,
             ToolKind::Tmux => CatalogIcon::Layers,
-            ToolKind::Docker => return Icon::default().path(DOCKER_ICON),
+            ToolKind::Docker => return DOCKER_ICON.into(),
             ToolKind::Kubernetes => CatalogIcon::ShipWheel,
             ToolKind::Services => CatalogIcon::ServerCog,
             ToolKind::Processes => CatalogIcon::ListFilter,
@@ -702,7 +942,8 @@ impl ToolKind {
             ToolKind::Monitor => CatalogIcon::Activity,
             ToolKind::Gpu => CatalogIcon::Gpu,
             ToolKind::Projects => CatalogIcon::FolderCode,
-        })
+        }
+        .path()
     }
 }
 
@@ -783,6 +1024,34 @@ pub enum ExplorerCommand {
         remote: bool,
         path: Option<String>,
     },
+    /// `Open` on a file: edit it, or hand it to this computer's default
+    /// program when the editor cannot take it (not text; a local one too
+    /// large), as File Explorer would (issue #187).
+    OpenFile {
+        remote: bool,
+        path: Option<String>,
+    },
+    /// 用默认程序打开: open a file with the program this computer opens its
+    /// kind with, `path` or else the one under the cursor. A remote one opens
+    /// as a copy here, written back each time the program saves it.
+    OpenWithDefault {
+        remote: bool,
+        path: Option<String>,
+    },
+    /// 用外部编辑器编辑: the same with 外部编辑器 from the settings (issue
+    /// #168).
+    EditExternally {
+        remote: bool,
+        path: Option<String>,
+    },
+    /// The answer to the question a copy opened with a program here asked,
+    /// as it could not be written back because the file on the server
+    /// changed since: 覆盖 writes it over that file anyway, 取消 leaves it
+    /// till the next save.
+    ResolveCopyConflict {
+        path: String,
+        overwrite: bool,
+    },
     /// WinSCP's 打开目录/书签 dialog: type a directory or pick a bookmark.
     OpenDirectory {
         remote: bool,
@@ -793,12 +1062,55 @@ pub enum ExplorerCommand {
     Reveal {
         path: String,
     },
+    /// 同步浏览, WinSCP's synchronized browsing: when one pane changes
+    /// folder, the other makes the same move. Kept for the host.
+    SyncBrowsing {
+        on: bool,
+    },
+    /// 同步浏览 found no folder to follow into on this side: make it, with
+    /// the ones above it, then go there.
+    CreateSyncFolder {
+        remote: bool,
+        path: String,
+    },
     /// 复制路径 on the path label: the directory shown.
     CopyPath {
         remote: bool,
     },
     /// 复制路径 on a row: the selected rows' full paths, one per line.
     CopySelectedPaths {
+        remote: bool,
+    },
+    /// 复制名称 on a row: the selected rows' names, one per line (issue
+    /// #198).
+    CopySelectedNames {
+        remote: bool,
+    },
+    /// 在新终端中打开 on an SFTP tab: a new terminal tab whose shell starts
+    /// in the folder `path`, the host's on the remote side and this
+    /// computer's on the local one, as WinSCP's 在 PuTTY 中打开. 在终端中打开
+    /// in a remote terminal's 文件: `cd` there in that terminal (issue #198).
+    OpenInTerminal {
+        remote: bool,
+        path: String,
+    },
+    /// 插入路径 in the right sidebar's 文件: `paths` typed into its
+    /// terminal, each one word to the shell, without Enter.
+    InsertPaths {
+        remote: bool,
+        paths: Vec<String>,
+    },
+    /// 转到链接目标: the folder a selected link points to, or the folder of
+    /// the file it points to with that file selected. Remote side only.
+    GoToLinkTarget {
+        remote: bool,
+    },
+    /// 新建 › 符号链接…: name a link and where it points. Remote side only.
+    NewLink {
+        remote: bool,
+    },
+    /// 移动到…: move the selection into another folder. Remote side only.
+    MoveTo {
         remote: bool,
     },
     /// Move keyboard focus to a pane's file list.
@@ -839,6 +1151,16 @@ pub enum ExplorerCommand {
         paths: Vec<String>,
         target: String,
     },
+    /// The user chose another folder for a download than the one offered:
+    /// the next downloads start from it.
+    RememberDownloadFolder {
+        path: String,
+    },
+    /// The user dragged the transfer queue to `height` pixels: the next
+    /// queues open at it, in tabs or in the sidebar as this one is.
+    RememberQueueHeight {
+        height: u32,
+    },
     /// Put a confirmed upload or download on the transfer queue.
     Enqueue(crate::explorer::TransferJob),
     /// Ask to delete the pane's selection.
@@ -870,6 +1192,9 @@ pub enum ExplorerCommand {
         paths: Vec<std::path::PathBuf>,
         target: String,
     },
+    /// Upload what the system clipboard holds, as files copied in File
+    /// Explorer, Finder or an IDE, into the remote folder (issue #129).
+    PasteFiles,
     Answer {
         request_id: u64,
         answer: crate::sftp::TransferAnswer,

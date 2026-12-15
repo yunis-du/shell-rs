@@ -32,8 +32,12 @@ win="ShellRS-$version-windows-x86_64-setup.exe"
 # A portable copy updates from the same zip a person downloads.
 win_portable="ShellRS-$version-windows-x86_64-portable.zip"
 linux="ShellRS-$version-linux-x86_64.AppImage"
+linux_arm="ShellRS-$version-linux-aarch64.AppImage"
+# A portable copy on Linux likewise updates from the tar.gz a person downloads.
+linux_portable="ShellRS-$version-linux-x86_64-portable.tar.gz"
+linux_arm_portable="ShellRS-$version-linux-aarch64-portable.tar.gz"
 
-for name in "$mac_arm" "$mac_intel" "$dmg_arm" "$dmg_intel" "$win" "$win_portable" "$linux"; do
+for name in "$mac_arm" "$mac_intel" "$dmg_arm" "$dmg_intel" "$win" "$win_portable" "$linux" "$linux_arm" "$linux_portable" "$linux_arm_portable"; do
     if [ ! -s "$dist/$name" ]; then
         echo "Missing or empty release package: $dist/$name" >&2
         exit 1
@@ -74,11 +78,17 @@ jq -n -j \
     --argjson win "$(asset "$win")" \
     --argjson win_portable "$(asset "$win_portable")" \
     --argjson linux "$(asset "$linux")" \
+    --argjson linux_arm "$(asset "$linux_arm")" \
+    --argjson linux_portable "$(asset "$linux_portable")" \
+    --argjson linux_arm_portable "$(asset "$linux_arm_portable")" \
     --arg dmg_arm "$base/$dmg_arm" \
     --arg dmg_intel "$base/$dmg_intel" \
     --arg win_url "$base/$win" \
     --arg win_portable_url "$base/$win_portable" \
     --arg linux_url "$base/$linux" \
+    --arg linux_arm_url "$base/$linux_arm" \
+    --arg linux_portable_url "$base/$linux_portable" \
+    --arg linux_arm_portable_url "$base/$linux_arm_portable" \
     '{
         schema: 1,
         channel: $channel,
@@ -93,14 +103,20 @@ jq -n -j \
             "macos-x86_64": $mac_intel,
             "windows-x86_64": $win,
             "windows-x86_64-portable": $win_portable,
-            "linux-x86_64": $linux
+            "linux-x86_64": $linux,
+            "linux-aarch64": $linux_arm,
+            "linux-x86_64-portable": $linux_portable,
+            "linux-aarch64-portable": $linux_arm_portable
         },
         installers: {
             "macos-aarch64": $dmg_arm,
             "macos-x86_64": $dmg_intel,
             "windows-x86_64": $win_url,
             "windows-x86_64-portable": $win_portable_url,
-            "linux-x86_64": $linux_url
+            "linux-x86_64": $linux_url,
+            "linux-aarch64": $linux_arm_url,
+            "linux-x86_64-portable": $linux_portable_url,
+            "linux-aarch64-portable": $linux_arm_portable_url
         }
     }' >"$work/manifest.json"
 
@@ -109,7 +125,7 @@ printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S \
     -m "$work/manifest.json" \
     -x "$work/manifest.json.minisig" \
     -t "shellrs-manifest $channel $version"
-minisign -Vm "$work/manifest.json" -P "$public_key" -q
+minisign -Vm "$work/manifest.json" -x "$work/manifest.json.minisig" -P "$public_key" -q
 
 jq -n \
     --rawfile manifest "$work/manifest.json" \

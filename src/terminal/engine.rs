@@ -1,5 +1,7 @@
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -21,10 +23,12 @@ use alacritty_terminal::vte::ansi::{
 use futures::future::{Either, select};
 use gpui_kit::SharedString;
 
-use crate::connection::{ConnectionPrompt, ConnectionPromptReply, Latency};
+use crate::connection::{ConnectionPrompt, ConnectionPromptReply, Latency, LogEvent};
 use crate::host::HostOs;
 use crate::i18n::t;
+use crate::shared::{ConnectionLog, LogLineKind};
 
+use super::charset::OutputDecoder;
 use super::directory::ReportedDirectory;
 use super::encoding::{TerminalDecoder, TerminalEncoding};
 use super::highlight::{
@@ -32,12 +36,18 @@ use super::highlight::{
     advance_watching, current,
 };
 use super::links::{LinkMarker, url_search, visible_links};
+use super::login_commands::LoginTyping;
+#[cfg(test)]
+use super::login_commands::QUIET;
+use super::mouse::TrackingOff;
 use super::notices::{NoticeScanner, ProgramNotice, TerminalNotice};
+use super::recording::{Recorded, RecordingLines, RecordingOutcome, record};
 use super::run::{BusyReason, RunFailure, RunHandle};
 use super::search::{MatchMarker, SearchDirection, SearchMark, SearchPosition, TerminalSearch};
-use super::zmodem::{Fed, Shown, Zmodem, ZmodemControl, ZmodemDirection, ZmodemReply};
+use super::xmodem::ModemTransfer;
+use super::zmodem::{Fed, Shown, TransferDirection, Zmodem, ZmodemControl, ZmodemReply};
 use super::{
-    ExecRequest, ExecResult, SharedTerminalTransportFactory, TerminalChannels, TerminalColors,
+    ExecOutput, ExecRequest, SharedTerminalTransportFactory, TerminalChannels, TerminalColors,
     TerminalInteraction, TerminalLifecycle, TerminalSize, TerminalStatus, TerminalTheme,
     TerminalTransportCommand, TerminalTransportEvent,
 };
@@ -119,10 +129,25 @@ pub struct TerminalEngine {
     /// The folder the shell last reported on this connection.
     directory: Option<ReportedDirectory>,
     reconnect_on_enter: bool,
+    /// The recording going on (录制当前终端), if any.
+    recording: Option<ActiveRecording>,
+    /// Where the parser thread, this connection's and the next one's, hands
+    /// the recording its lines: reconnecting goes on recording.
+    recording_lines: RecordingLines,
+    /// The recordings started so far, to number the next.
+    recordings: u64,
     generation: u64,
     size: TerminalSize,
     event_sender: mpsc::Sender<TerminalUiEvent>,
     event_task: Option<gpui_kit::Task<()>>,
+    /// What each connection told on its way (连接日志, issue #212).
+    connection_log: gpui_kit::Entity<ConnectionLog>,
+}
+
+/// A recording going on: which one, and the file it goes into.
+struct ActiveRecording {
+    id: u64,
+    path: PathBuf,
 }
 
 impl TerminalEngine {
@@ -135,17 +160,26 @@ impl TerminalEngine {
         let (event_sender, event_receiver) = mpsc::channel();
         let highlights = Arc::new(Mutex::new(TerminalHighlights::current(cx)));
         let theme = Arc::new(Mutex::new(TerminalColors::current(cx)));
+        let recording_lines = RecordingLines::default();
         let runtime = TerminalRuntime::start(
             generation,
             size,
-            factory.create(),
+            Launch::of(&factory),
             event_sender.clone(),
-            highlights.clone(),
-            theme.clone(),
+            ParserShared {
+                highlights: highlights.clone(),
+                theme: theme.clone(),
+                recording: recording_lines.clone(),
+            },
             TerminalInteraction::current(cx),
         );
         let channels = TerminalChannels::default();
         channels.attach(runtime.commands.clone());
+        let connection_log = gpui_kit::AppContext::new(cx, |_| {
+            let mut log = ConnectionLog::default();
+            log.push(LogLineKind::Connecting { again: false });
+            log
+        });
         let highlights_observer = cx.observe_global::<TerminalHighlights>(|this, cx| {
             *this
                 .highlights
@@ -180,10 +214,14 @@ impl TerminalEngine {
             channels,
             directory: None,
             reconnect_on_enter: false,
+            recording: None,
+            recording_lines,
+            recordings: 0,
             generation,
             size,
             event_sender,
             event_task: None,
+            connection_log,
         };
         this.event_task = Some(Self::listen(event_receiver, cx));
         this
@@ -246,8 +284,10 @@ impl TerminalEngine {
         match event.kind {
             TerminalUiEventKind::Started => {
                 self.lifecycle = TerminalLifecycle::Running;
+                self.log(LogLineKind::ShellOpened, cx);
                 return Some(TerminalEvent::Started);
             }
+            TerminalUiEventKind::Log(entry) => self.log(LogLineKind::Step(entry), cx),
             TerminalUiEventKind::Wakeup => {
                 self.runtime.wakeup_pending.store(false, Ordering::Release);
             }
@@ -255,12 +295,27 @@ impl TerminalEngine {
             TerminalUiEventKind::ResetTitle => self.title = None,
             TerminalUiEventKind::Exited { code, signal } => {
                 self.append_reconnect_hint();
+                self.log(
+                    LogLineKind::Exited {
+                        code,
+                        signal: signal.clone(),
+                    },
+                    cx,
+                );
                 self.lifecycle = TerminalLifecycle::Exited { code, signal };
                 self.latency = None;
                 self.directory = None;
+                return Some(TerminalEvent::Exited);
             }
             TerminalUiEventKind::Failed(error) => {
                 self.append_reconnect_hint();
+                // Up and running, it went away; else it never came up.
+                let line = if matches!(self.lifecycle, TerminalLifecycle::Running) {
+                    LogLineKind::Lost(error.clone())
+                } else {
+                    LogLineKind::Failed(error.clone())
+                };
+                self.log(line, cx);
                 self.lifecycle = TerminalLifecycle::Failed(error);
                 self.latency = None;
                 self.directory = None;
@@ -278,6 +333,9 @@ impl TerminalEngine {
             }
             TerminalUiEventKind::Prompt(prompt) => {
                 return Some(TerminalEvent::PromptRequested(prompt));
+            }
+            TerminalUiEventKind::NeedsLegacyAlgorithms => {
+                return Some(TerminalEvent::NeedsLegacyAlgorithms);
             }
             TerminalUiEventKind::HostOs(os) => {
                 return Some(TerminalEvent::HostOsDetected(os));
@@ -304,6 +362,18 @@ impl TerminalEngine {
         None
     }
 
+    /// What each connection of this terminal told on its way.
+    pub fn connection_log(&self) -> gpui_kit::Entity<ConnectionLog> {
+        self.connection_log.clone()
+    }
+
+    fn log(&self, line: LogLineKind, cx: &mut gpui_kit::App) {
+        self.connection_log.update(cx, |log, cx| {
+            log.push(line);
+            cx.notify();
+        });
+    }
+
     pub(super) fn enable_reconnect_on_enter(&mut self) {
         self.reconnect_on_enter = true;
     }
@@ -318,21 +388,35 @@ impl TerminalEngine {
     }
 
     pub fn restart(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        self.start_again(false, cx);
+    }
+
+    /// Start a new connection, in a new emulator. With `keep_output`, what
+    /// the old one shows is drawn in it first: a remote terminal connected
+    /// again in its tab (issue #162).
+    fn start_again(&mut self, keep_output: bool, cx: &mut gpui_kit::Context<Self>) {
         self.generation = self.generation.saturating_add(1);
         self.runtime.shutdown();
+        let replay = keep_output
+            .then(|| super::kept_output::output_for_reconnect(&mut self.runtime.term.lock()))
+            .flatten();
         self.lifecycle = TerminalLifecycle::Starting;
         self.title = None;
         self.latency = None;
         self.directory = None;
-        // The new emulator starts empty; matches in the old one mean nothing.
+        self.log(LogLineKind::Connecting { again: true }, cx);
+        // Matches in the old emulator mean nothing in the new one.
         self.search.replace(None);
         self.runtime = TerminalRuntime::start(
             self.generation,
             self.size,
-            self.factory.create(),
+            Launch::of(&self.factory).showing_first(replay),
             self.event_sender.clone(),
-            self.highlights.clone(),
-            self.theme.clone(),
+            ParserShared {
+                highlights: self.highlights.clone(),
+                theme: self.theme.clone(),
+                recording: self.recording_lines.clone(),
+            },
             TerminalInteraction::current(cx),
         );
         self.channels.attach(self.runtime.commands.clone());
@@ -346,6 +430,17 @@ impl TerminalEngine {
     ) {
         self.factory = factory;
         self.restart(cx);
+    }
+
+    /// Connect again with `factory`, what the terminal shows kept; see
+    /// [`Self::start_again`].
+    pub fn reconnect_with_factory(
+        &mut self,
+        factory: SharedTerminalTransportFactory,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        self.factory = factory;
+        self.start_again(true, cx);
     }
 
     pub fn reply_to_prompt(&self, request_id: u64, reply: ConnectionPromptReply) {
@@ -370,6 +465,7 @@ impl TerminalEngine {
     }
 
     pub fn stop(&mut self, message: &str, cx: &mut gpui_kit::Context<Self>) {
+        self.log(LogLineKind::Stopped(message.to_string()), cx);
         self.generation = self.generation.saturating_add(1);
         self.runtime.shutdown();
         self.channels.detach();
@@ -437,12 +533,22 @@ impl TerminalEngine {
         run: bool,
         replace: bool,
     ) -> Result<(), SharedString> {
-        if !self.lifecycle.accepts_input() {
-            return Err(t!("terminal.command.not_connected"));
-        }
+        self.takes_command()?;
         self.send_user_input(encode_command(command, run, replace, self.mode())?)
             .then_some(())
             .ok_or_else(|| t!("terminal.command.unmappable"))
+    }
+
+    /// Whether a command may go on the shell's input line now: not while
+    /// the shell is not running or a full-screen program has the keys.
+    pub fn takes_command(&self) -> Result<(), SharedString> {
+        if !self.lifecycle.accepts_input() {
+            return Err(t!("terminal.command.not_connected"));
+        }
+        if self.mode().contains(TermMode::ALT_SCREEN) {
+            return Err(t!("terminal.command.full_screen"));
+        }
+        Ok(())
     }
 
     pub fn resize(&mut self, size: TerminalSize, cx: &mut gpui_kit::Context<Self>) {
@@ -465,6 +571,13 @@ impl TerminalEngine {
             .term
             .lock()
             .scroll_display(Scroll::Delta(lines));
+        cx.notify();
+    }
+
+    /// A page of the scrollback up or down.
+    pub fn scroll_page(&mut self, up: bool, cx: &mut gpui_kit::Context<Self>) {
+        let page = if up { Scroll::PageUp } else { Scroll::PageDown };
+        self.runtime.term.lock().scroll_display(page);
         cx.notify();
     }
 
@@ -594,8 +707,77 @@ impl TerminalEngine {
         super::kept_output::kept_output(&self.runtime.term.lock(), super::KEPT_LINES)
     }
 
+    /// The last `lines` rows of output with anything in them, as plain
+    /// text; on a full-screen program's screen, its picture.
+    pub fn recent_text(&self, lines: usize) -> super::TerminalText {
+        super::plain_text::recent_text(&self.runtime.term.lock(), lines)
+    }
+
     pub fn has_selection(&self) -> bool {
         self.selection_text().is_some_and(|text| !text.is_empty())
+    }
+
+    /// The file the recording going on goes into, if there is one.
+    pub fn recording(&self) -> Option<&Path> {
+        self.recording
+            .as_ref()
+            .map(|recording| recording.path.as_path())
+    }
+
+    /// Record what the terminal shows from now on into `file`, which is at
+    /// `path`, until [`Self::stop_recording`] or the terminal closes; the
+    /// one going on stops first. Its number, for [`Self::recording_failed`],
+    /// and how it ends.
+    pub fn start_recording(
+        &mut self,
+        path: PathBuf,
+        file: File,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> io::Result<(u64, RecordingOutcome)> {
+        self.stop_recording(cx);
+        let (lines, outcome) = record(file)?;
+        *lock_recording(&self.recording_lines) = Some(lines);
+        self.recordings += 1;
+        self.recording = Some(ActiveRecording {
+            id: self.recordings,
+            path,
+        });
+        cx.notify();
+        Ok((self.recordings, outcome))
+    }
+
+    /// End the recording going on, the line the cursor is on last: its
+    /// outcome tells once the file has all of it.
+    pub fn stop_recording(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if self.recording.take().is_some() {
+            self.end_recording();
+            cx.notify();
+        }
+    }
+
+    /// The recording numbered `id` stopped by itself: its file could not
+    /// be written.
+    pub fn recording_failed(&mut self, id: u64, cx: &mut gpui_kit::Context<Self>) {
+        if self
+            .recording
+            .as_ref()
+            .is_some_and(|recording| recording.id == id)
+        {
+            self.recording = None;
+            lock_recording(&self.recording_lines).take();
+            cx.notify();
+        }
+    }
+
+    fn end_recording(&self) {
+        let Some(lines) = lock_recording(&self.recording_lines).take() else {
+            return;
+        };
+        let term = self.runtime.term.lock();
+        let open = (!term.mode().contains(TermMode::ALT_SCREEN))
+            .then(|| super::highlight::cursor_line(&term))
+            .filter(|line| !line.trim().is_empty());
+        let _ = lines.send(Recorded::End(open));
     }
 
     pub fn mode(&self) -> TermMode {
@@ -646,7 +828,7 @@ impl TerminalEngine {
     /// Run `command` beside the shell, on the terminal's own connection; see
     /// [`ExecRequest`]. `None` while the shell is not running, and so there
     /// is no connection to run it on.
-    pub fn exec(&self, command: String) -> Option<mpsc::Receiver<ExecResult>> {
+    pub fn exec(&self, command: String) -> Option<mpsc::Receiver<ExecOutput>> {
         if !matches!(self.lifecycle, TerminalLifecycle::Running) {
             return None;
         }
@@ -698,7 +880,7 @@ impl TerminalEngine {
     /// transfer the terminal.
     pub fn upload_dropped(&self, files: Vec<PathBuf>) -> Result<(), SharedString> {
         if self.runtime.transferring() {
-            return Err(t!("terminal.zmodem.busy"));
+            return Err(t!("terminal.transfer.busy"));
         }
         // Sent first: `rz` answers once the other end has run it.
         let _ = self.runtime.zmodem.try_send(ZmodemControl::Dropped(files));
@@ -710,7 +892,28 @@ impl TerminalEngine {
         })
     }
 
-    /// Whether a ZMODEM transfer has the terminal.
+    /// Start an XMODEM or YMODEM transfer the user chose from the menu
+    /// (issue #108), once the other end runs its side. Says why not while
+    /// the terminal is not connected, a transfer has it, or a run that
+    /// another transfer would garble.
+    pub fn start_modem(&self, transfer: ModemTransfer) -> Result<(), SharedString> {
+        if !self.lifecycle.accepts_input() {
+            return Err(t!("terminal.transfer.not_connected"));
+        }
+        if self.runtime.transferring() {
+            return Err(t!("terminal.transfer.busy"));
+        }
+        if lock_run(&self.runtime.run)
+            .as_ref()
+            .is_some_and(RunHandle::is_active)
+        {
+            return Err(t!("terminal.transfer.running_command"));
+        }
+        let _ = self.runtime.zmodem.try_send(ZmodemControl::Start(transfer));
+        Ok(())
+    }
+
+    /// Whether a file transfer (ZMODEM, XMODEM or YMODEM) has the terminal.
     pub fn transferring(&self) -> bool {
         self.runtime.transferring()
     }
@@ -861,19 +1064,38 @@ impl gpui_kit::EventEmitter<TerminalEvent> for TerminalEngine {}
 
 impl Drop for TerminalEngine {
     fn drop(&mut self) {
+        // Closing the tab keeps what it recorded.
+        self.end_recording();
         self.runtime.shutdown();
     }
+}
+
+fn lock_recording(
+    lines: &RecordingLines,
+) -> std::sync::MutexGuard<'_, Option<mpsc::Sender<Recorded>>> {
+    lines.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 #[derive(Clone, Debug)]
 pub enum TerminalEvent {
     /// Emitted only by TerminalView for direct user input, never by the engine.
     Input(super::TerminalInputEvent),
+    /// The user copied the selection to the clipboard: how many characters
+    /// (see [`super::character_count`]). Emitted only by TerminalView;
+    /// what a program copies with OSC 52 doesn't count.
+    Copied(usize),
     /// The shell is there: connected, for a remote terminal, again after
     /// each reconnection.
     Started,
+    /// The shell ended on its own: it exited, or the server ended it. A
+    /// remote terminal's connection may outlive it for a while, as long as
+    /// the right sidebar's 文件 has a channel open on it.
+    Exited,
     PromptRequested(ConnectionPrompt),
     HostOsDetected(HostOs),
+    /// The connection failed on a server of old algorithms only, which
+    /// the login did not offer (issue #4); the failure follows.
+    NeedsLegacyAlgorithms,
     /// Something to show the user while they look elsewhere.
     Notice(TerminalNotice),
     /// The shell reported another folder than the last one.
@@ -884,7 +1106,7 @@ pub enum TerminalEvent {
     /// `rz` or `sz` started on the other end: the user chooses the files
     /// to upload or the folder to download into, and the answer goes to
     /// [`TerminalEngine::zmodem_reply`].
-    ZmodemAsk(ZmodemDirection),
+    ZmodemAsk(TransferDirection),
     /// Files were dropped on a terminal that takes them (a remote one),
     /// for [`TerminalEngine::upload_dropped`]. The view sends it.
     FilesDropped(Vec<PathBuf>),
@@ -906,16 +1128,73 @@ struct TerminalRuntime {
     transferring: Arc<AtomicBool>,
 }
 
+/// One connection of a terminal: its transport, what it types once
+/// logged in, and what the terminal showed before it.
+struct Launch {
+    transport: Box<dyn super::TerminalTransport>,
+    login: LoginTyping,
+    /// What the terminal reads and types in: `None` for UTF-8.
+    encoding: Option<&'static encoding_rs::Encoding>,
+    /// Drawn in the new emulator before anything the transport sends,
+    /// and before it is first shown.
+    replay: Option<Vec<u8>>,
+}
+
+impl Launch {
+    fn of(factory: &SharedTerminalTransportFactory) -> Self {
+        Self {
+            transport: factory.create(),
+            login: LoginTyping::new(factory.login_commands()),
+            encoding: super::charset::encoding_of(factory.charset()),
+            replay: None,
+        }
+    }
+
+    /// The same, `replay` drawn first.
+    fn showing_first(self, replay: Option<Vec<u8>>) -> Self {
+        Self { replay, ..self }
+    }
+
+    #[cfg(test)]
+    fn typing_nothing(transport: Box<dyn super::TerminalTransport>) -> Self {
+        Self {
+            transport,
+            login: LoginTyping::default(),
+            encoding: None,
+            replay: None,
+        }
+    }
+}
+
+/// What a terminal shares with the parser thread of each of its
+/// connections.
+#[derive(Clone)]
+struct ParserShared {
+    highlights: SharedHighlights,
+    theme: SharedTheme,
+    recording: RecordingLines,
+}
+
 impl TerminalRuntime {
     fn start(
         generation: u64,
         size: TerminalSize,
-        transport: Box<dyn super::TerminalTransport>,
+        launch: Launch,
         ui_events: mpsc::Sender<TerminalUiEvent>,
-        highlights: SharedHighlights,
-        theme: SharedTheme,
+        shared: ParserShared,
         interaction: TerminalInteraction,
     ) -> Self {
+        let mut interaction = interaction;
+        // A host-specific legacy codec already handles both directions at
+        // the transport boundary. Keep the global codec out of that stream.
+        if launch.encoding.is_some() {
+            interaction.encoding = TerminalEncoding::Utf8;
+        }
+        let ParserShared {
+            highlights,
+            theme,
+            recording,
+        } = shared;
         let (commands, command_receiver) = mpsc::channel();
         let (transport_events, transport_receiver) = async_channel::unbounded();
         let shared_size = Arc::new(Mutex::new(size));
@@ -937,22 +1216,44 @@ impl TerminalRuntime {
         let run: Arc<Mutex<Option<RunHandle>>> = Arc::default();
         let (zmodem, zmodem_controls) = async_channel::unbounded();
         let transferring = Arc::new(AtomicBool::new(false));
+        let Launch {
+            transport,
+            login,
+            encoding,
+            replay,
+        } = launch;
+        // Everything typed goes on `commands`: in another encoding than
+        // UTF-8, it is encoded on its way to the transport.
+        let command_receiver = match encoding {
+            Some(encoding) => super::charset::encoding_commands(command_receiver, encoding),
+            None => command_receiver,
+        };
         let mut parser = Parser {
             term: term.clone(),
             processor: Processor::new(),
             decoder: TerminalDecoder::new(interaction.encoding),
             notices: NoticeScanner::default(),
+            mouse: TrackingOff::default(),
+            recording,
             watcher: LineWatcher::new(current(&highlights)),
             highlights,
             proxy: parser_proxy,
             run: run.clone(),
             zmodem: Zmodem::default(),
             transferring: transferring.clone(),
+            login,
+            host_decoder: encoding.map(OutputDecoder::new),
         };
+        // Here, not on the parser thread: no frame shows the new emulator
+        // empty.
+        if let Some(replay) = replay {
+            parser.processor.advance(&mut *term.lock(), &replay);
+        }
         thread::Builder::new()
             .name("shellrs-terminal-parser".into())
             .spawn(move || {
                 loop {
+                    parser.type_login_commands(Instant::now());
                     // Output inside a synchronized update is held back until
                     // the program ends it. Alacritty's own event loop draws
                     // it anyway once the update's time is up, so a program
@@ -960,8 +1261,11 @@ impl TerminalRuntime {
                     // lost) does not freeze the screen; this loop has to too.
                     // A transfer waits for the other end only so long, too.
                     let deadline = earliest(
-                        parser.processor.sync_timeout().sync_timeout(),
-                        parser.zmodem.deadline(),
+                        earliest(
+                            parser.processor.sync_timeout().sync_timeout(),
+                            parser.zmodem.deadline(),
+                        ),
+                        parser.login.deadline(),
                     );
                     let event = match receive(&transport_receiver, &zmodem_controls, deadline) {
                         Received::Event(event) => event,
@@ -989,9 +1293,11 @@ impl TerminalRuntime {
                     };
                     match event {
                         TerminalTransportEvent::Started => {
+                            parser.login.started(Instant::now());
                             parser.proxy.send(TerminalUiEventKind::Started);
                         }
                         TerminalTransportEvent::Output(bytes) => {
+                            parser.login.output(Instant::now());
                             // Files dropped on the terminal come as a control
                             // sent before the `rz` typed for them, but its
                             // answer may be here with the control still
@@ -1030,6 +1336,20 @@ impl TerminalRuntime {
                         TerminalTransportEvent::Prompt(prompt) => {
                             parser.proxy.send(TerminalUiEventKind::Prompt(prompt));
                         }
+                        TerminalTransportEvent::Log(entry) => {
+                            // Where OpenSSH shows it, before the shell: the
+                            // notice, or the link the login waits on.
+                            if let LogEvent::Banner(banner) = &entry.event {
+                                append_banner(&parser.term, &mut parser.processor, banner);
+                                parser.proxy.wakeup();
+                            }
+                            parser.proxy.send(TerminalUiEventKind::Log(entry));
+                        }
+                        TerminalTransportEvent::NeedsLegacyAlgorithms => {
+                            parser
+                                .proxy
+                                .send(TerminalUiEventKind::NeedsLegacyAlgorithms);
+                        }
                         TerminalTransportEvent::Exited { code, signal } => {
                             let fed = parser.zmodem.disconnected();
                             parser.transfer(fed);
@@ -1065,6 +1385,17 @@ impl TerminalRuntime {
                                 &t!("terminal.notice.error", error = error),
                             );
                             parser.proxy.send(TerminalUiEventKind::Failed(error));
+                            parser.proxy.wakeup();
+                        }
+                        TerminalTransportEvent::Lost(reason) => {
+                            let fed = parser.zmodem.disconnected();
+                            parser.transfer(fed);
+                            append_message_with_processor(
+                                &parser.term,
+                                &mut parser.processor,
+                                &t!("terminal.notice.lost", reason = reason),
+                            );
+                            parser.proxy.send(TerminalUiEventKind::Failed(reason));
                             parser.proxy.wakeup();
                         }
                     }
@@ -1131,7 +1462,7 @@ impl TerminalRuntime {
         let _ = self.commands.send(TerminalTransportCommand::Shutdown);
     }
 
-    fn exec(&self, command: String) -> Option<mpsc::Receiver<ExecResult>> {
+    fn exec(&self, command: String) -> Option<mpsc::Receiver<ExecOutput>> {
         let (reply, receiver) = mpsc::channel();
         self.commands
             .send(TerminalTransportCommand::Exec(ExecRequest {
@@ -1307,6 +1638,10 @@ enum TerminalUiEventKind {
         signal: Option<String>,
     },
     Failed(String),
+    /// See [`TerminalTransportEvent::Log`].
+    Log(crate::connection::LogEntry),
+    /// See [`TerminalTransportEvent::NeedsLegacyAlgorithms`].
+    NeedsLegacyAlgorithms,
     Prompt(ConnectionPrompt),
     HostOs(HostOs),
     Latency(Latency),
@@ -1322,7 +1657,7 @@ enum TerminalUiEventKind {
     /// A finished line that a 关键字高亮 rule tells of.
     Keyword(KeywordHit),
     /// `rz` or `sz` started: the user chooses files or a folder.
-    ZmodemAsk(ZmodemDirection),
+    ZmodemAsk(TransferDirection),
 }
 
 fn append_message(term: &Arc<FairMutex<AlacrittyTerm>>, message: &str) {
@@ -1343,6 +1678,22 @@ fn append_message_with_processor(
         processor.stop_sync(&mut *term);
     }
     processor.advance(&mut *term, line.as_bytes());
+}
+
+/// The server's banner, on lines of its own: as it came, made safe to show
+/// ([`crate::ssh::safe_banner`]). Not in the host's charset: the protocol
+/// has it in UTF-8.
+fn append_banner(term: &Arc<FairMutex<AlacrittyTerm>>, processor: &mut Processor, banner: &str) {
+    let mut term = term.lock();
+    // After what a reconnected terminal kept, which may end mid-line.
+    let mut text = if term.grid().cursor.point.column.0 == 0 {
+        String::new()
+    } else {
+        "\r\n".to_string()
+    };
+    text.push_str(&banner.replace('\n', "\r\n"));
+    text.push_str("\r\n");
+    processor.advance(&mut *term, text.as_bytes());
 }
 
 /// What waiting for the transport came to.
@@ -1399,6 +1750,11 @@ struct Parser {
     decoder: TerminalDecoder,
     /// Alacritty drops the notifications programs ask for.
     notices: NoticeScanner,
+    /// Alacritty turns mouse tracking off one mode at a time, xterm all of
+    /// it at once.
+    mouse: TrackingOff,
+    /// Where the lines go while the terminal is recorded.
+    recording: RecordingLines,
     watcher: LineWatcher,
     highlights: SharedHighlights,
     proxy: TerminalEventProxy,
@@ -1406,9 +1762,27 @@ struct Parser {
     /// Takes the output first: `rz` and `sz`'s is not for the screen.
     zmodem: Zmodem,
     transferring: Arc<AtomicBool>,
+    /// What the connection types once logged in, as the output allows.
+    login: LoginTyping,
+    /// The output's encoding, when not UTF-8: the emulator and everything
+    /// beside it read it decoded.
+    host_decoder: Option<OutputDecoder>,
 }
 
 impl Parser {
+    /// Type the next of the login commands when it is due. Not into a
+    /// transfer, which they wait out.
+    fn type_login_commands(&mut self, now: Instant) {
+        if self.zmodem.active() {
+            self.login.hold(now);
+        } else if let Some(line) = self.login.due(now) {
+            let _ = self
+                .proxy
+                .commands
+                .send(TerminalTransportCommand::Write(line));
+        }
+    }
+
     /// Show what ZMODEM let through and wrote, in order, send what it
     /// answers, and ask what it asks.
     fn transfer(&mut self, fed: Fed) {
@@ -1440,7 +1814,10 @@ impl Parser {
     /// Output for the emulator, and for what reads it beside: 关键字高亮,
     /// the programs' notifications and folders, an `exec --terminal` run.
     fn output(&mut self, wire: &[u8], last: bool) {
-        let bytes = self.decoder.decode(wire, last);
+        let decoded = self.host_decoder.as_mut().map(|d| d.decode(wire));
+        let bytes = self
+            .decoder
+            .decode(decoded.as_deref().unwrap_or(wire), last);
         if bytes.is_empty() {
             if !wire.is_empty() {
                 feed_run(&self.run, wire);
@@ -1448,6 +1825,7 @@ impl Parser {
             return;
         }
         self.watcher.sync(current(&self.highlights));
+        let recording = lock_recording(&self.recording).clone();
         // The lines are only read under the lock; the rules match them
         // once it is let go.
         let lines = {
@@ -1455,15 +1833,24 @@ impl Parser {
             // Output that never pauses gives the wait no chance to see the
             // time is up.
             end_overdue_sync(&mut self.processor, &mut term);
-            let lines = advance_watching(
-                &mut self.processor,
-                &mut term,
-                bytes,
-                self.watcher.is_watching(),
-            );
+            let watching = self.watcher.is_watching() || recording.is_some();
+            let mut lines = Vec::new();
+            self.mouse.feed(bytes, |piece| {
+                lines.extend(advance_watching(
+                    &mut self.processor,
+                    &mut term,
+                    piece,
+                    watching,
+                ));
+            });
             self.proxy.answer(&term);
             lines
         };
+        if let Some(recording) = recording
+            && !lines.is_empty()
+        {
+            let _ = recording.send(Recorded::Lines(lines.clone()));
+        }
         if let Some(hit) = self.watcher.check(lines, Instant::now()) {
             self.proxy.send(TerminalUiEventKind::Keyword(hit));
         }
@@ -2163,6 +2550,23 @@ mod tests {
     }
 
     #[test]
+    fn a_block_selection_copies_the_same_columns_of_each_line() {
+        let mut term = test_term(12, 3);
+        feed(&mut term, b"ID   NAME\r\n7f2  web\r\n3a9  db");
+        term.selection = Some(Selection::new(
+            SelectionType::Block,
+            Point::new(Line(0), Column(5)),
+            Side::Left,
+        ));
+        term.selection
+            .as_mut()
+            .unwrap()
+            .update(Point::new(Line(2), Column(7)), Side::Right);
+        // A line shorter than the block brings no trailing blanks.
+        assert_eq!(term.selection_to_string().as_deref(), Some("NAM\nweb\ndb"));
+    }
+
+    #[test]
     fn selected_text_preserves_cjk_and_joins_soft_wrapped_lines() {
         let mut term = test_term(4, 2);
         feed(&mut term, "ab你cd".as_bytes());
@@ -2308,30 +2712,16 @@ mod tests {
 
     /// A terminal whose transport plays `script`.
     fn run_script(script: Vec<TerminalTransportEvent>) -> TerminalRuntime {
-        run_script_with_encoding(script, TerminalEncoding::Utf8)
+        run_script_recording(script, Arc::default())
     }
 
-    fn run_script_with_encoding(
+    /// The same, recorded into `recording` from the start.
+    fn run_script_recording(
         script: Vec<TerminalTransportEvent>,
-        encoding: TerminalEncoding,
+        recording: RecordingLines,
     ) -> TerminalRuntime {
-        let (ui_events, _) = mpsc::channel();
-        TerminalRuntime::start(
-            1,
-            TerminalSize::new(40, 4, 8, 16),
-            Box::new(ScriptedTransport(script)),
-            ui_events,
-            Arc::default(),
-            Arc::new(Mutex::new(TerminalTheme::default_for(
-                gpui_kit::component::ThemeMode::Light,
-            ))),
-            TerminalInteraction {
-                encoding,
-                ..TerminalInteraction::default()
-            },
-        )
+        run_script_options(script, recording, TerminalEncoding::Utf8)
     }
-
     #[test]
     fn legacy_output_decodes_across_reads_and_kept_text_stays_utf8() {
         let runtime = run_script_with_encoding(
@@ -2349,6 +2739,79 @@ mod tests {
             Color::Named(alacritty_terminal::vte::ansi::NamedColor::Red)
         );
         runtime.shutdown();
+    }
+    fn run_script_with_encoding(
+        script: Vec<TerminalTransportEvent>,
+        encoding: TerminalEncoding,
+    ) -> TerminalRuntime {
+        run_script_options(script, Arc::default(), encoding)
+    }
+    fn run_script_options(
+        script: Vec<TerminalTransportEvent>,
+        recording: RecordingLines,
+        encoding: TerminalEncoding,
+    ) -> TerminalRuntime {
+        let (ui_events, _) = mpsc::channel();
+        TerminalRuntime::start(
+            1,
+            TerminalSize::new(40, 4, 8, 16),
+            Launch::typing_nothing(Box::new(ScriptedTransport(script))),
+            ui_events,
+            ParserShared {
+                highlights: Arc::default(),
+                theme: Arc::new(Mutex::new(TerminalTheme::default_for(
+                    gpui_kit::component::ThemeMode::Light,
+                ))),
+                recording,
+            },
+            TerminalInteraction {
+                encoding,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// 录制当前终端 (issue #121) keeps the text the screen shows: no colors
+    /// or controls, a line as a carriage return left it, a wrapped line
+    /// whole, nothing of a full-screen program.
+    #[test]
+    fn a_recording_gets_the_lines_as_the_screen_shows_them() {
+        let (lines, recorded) = mpsc::channel();
+        let _runtime = run_script_recording(
+            vec![
+                TerminalTransportEvent::Started,
+                TerminalTransportEvent::Output(
+                    "\x1b[01;32mroot@web1\x1b[00m:~# ls\r\nalpha.txt  会议纪要.md\r\n"
+                        .as_bytes()
+                        .to_vec(),
+                ),
+                TerminalTransportEvent::Output(b"10%\r100% done\r\n".to_vec()),
+                TerminalTransportEvent::Output(format!("{}\r\n", "x".repeat(50)).into_bytes()),
+                TerminalTransportEvent::Output(
+                    b"\x1b[?1049hvim's screen\r\n~\r\n\x1b[?1049lroot@web1:~# ".to_vec(),
+                ),
+            ],
+            Arc::new(Mutex::new(Some(lines))),
+        );
+        let mut got = Vec::new();
+        while got.len() < 4 {
+            match recorded.recv_timeout(Duration::from_secs(2)) {
+                Ok(Recorded::Lines(lines)) => got.extend(lines),
+                Ok(Recorded::End(_)) => panic!("only the engine ends it"),
+                Err(error) => panic!("{error}: {got:?}"),
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                "root@web1:~# ls".to_string(),
+                "alpha.txt  会议纪要.md".into(),
+                "100% done".into(),
+                "x".repeat(50),
+            ]
+        );
+        // The prompt has no line feed yet, and vim's lines never go in.
+        assert!(recorded.recv_timeout(Duration::from_millis(200)).is_err());
     }
 
     /// The screen's text once it holds `text`, or what it holds after two
@@ -2391,6 +2854,30 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(150));
     }
 
+    /// Issue #212: the server's banner, Tailscale's sign-in link, is shown
+    /// before the shell, below what a reconnected terminal kept.
+    #[test]
+    fn the_servers_banner_is_drawn_before_the_shell() {
+        let banner = |text: &str| {
+            TerminalTransportEvent::Log(crate::connection::LogEntry {
+                at: std::time::SystemTime::UNIX_EPOCH,
+                jump_host: None,
+                event: LogEvent::Banner(text.into()),
+            })
+        };
+        let runtime = run_script(vec![
+            TerminalTransportEvent::Replay(b"$ exit".to_vec()),
+            banner("# An additional check.\n# Visit: https://x.test/a"),
+            TerminalTransportEvent::Started,
+            TerminalTransportEvent::Output(b"$ ".to_vec()),
+        ]);
+        let screen = screen_once_it_shows(&runtime, "a\n$");
+        assert!(
+            screen.starts_with("$ exit\n# An additional check.\n# Visit: https://x.test/a\n$"),
+            "{screen}"
+        );
+    }
+
     #[test]
     fn what_a_terminal_kept_is_drawn_above_its_shell() {
         let runtime = run_script(vec![
@@ -2400,6 +2887,35 @@ mod tests {
         ]);
         let screen = screen_once_it_shows(&runtime, "src\n$");
         assert!(screen.starts_with("$ ls\nsrc\n$"), "{screen}");
+    }
+
+    /// What a terminal connected again in its tab showed (issue #162) is
+    /// on its new screen from the start, the new shell below it.
+    #[test]
+    fn what_a_reconnected_terminal_showed_is_there_from_the_start() {
+        let (ui_events, _) = mpsc::channel();
+        let script = vec![
+            TerminalTransportEvent::Started,
+            TerminalTransportEvent::Output(b"new$ ".to_vec()),
+        ];
+        let runtime = TerminalRuntime::start(
+            2,
+            TerminalSize::new(40, 4, 8, 16),
+            Launch::typing_nothing(Box::new(ScriptedTransport(script)))
+                .showing_first(Some(b"old$ ls\r\nsrc\r\n".to_vec())),
+            ui_events,
+            ParserShared {
+                highlights: Arc::default(),
+                theme: Arc::new(Mutex::new(TerminalTheme::default_for(
+                    gpui_kit::component::ThemeMode::Light,
+                ))),
+                recording: Arc::default(),
+            },
+            TerminalInteraction::default(),
+        );
+        assert_eq!(line_text(&runtime.term.lock(), 1), "src");
+        let screen = screen_once_it_shows(&runtime, "new$");
+        assert!(screen.starts_with("old$ ls\nsrc\nnew$"), "{screen}");
     }
 
     #[test]
@@ -2484,24 +3000,59 @@ mod tests {
         mpsc::Receiver<TerminalTransportCommand>,
         mpsc::Receiver<TerminalUiEvent>,
     ) {
+        piped_with(&[], None, encoding)
+    }
+
+    /// [`piped`], for a connection that types `lines` once logged in.
+    fn piped_typing(
+        lines: &[String],
+    ) -> (
+        TerminalRuntime,
+        mpsc::Sender<TerminalTransportEvent>,
+        mpsc::Receiver<TerminalTransportCommand>,
+        mpsc::Receiver<TerminalUiEvent>,
+    ) {
+        piped_with(lines, None, TerminalEncoding::Utf8)
+    }
+
+    /// [`piped`], typing `lines` once logged in, the terminal in
+    /// `encoding` (`None` for UTF-8).
+    fn piped_with(
+        lines: &[String],
+        encoding: Option<&'static encoding_rs::Encoding>,
+        global: TerminalEncoding,
+    ) -> (
+        TerminalRuntime,
+        mpsc::Sender<TerminalTransportEvent>,
+        mpsc::Receiver<TerminalTransportCommand>,
+        mpsc::Receiver<TerminalUiEvent>,
+    ) {
         let (events, events_in) = mpsc::channel();
         let (commands_out, commands) = mpsc::channel();
         let (ui_events, ui) = mpsc::channel();
         let runtime = TerminalRuntime::start(
             1,
             TerminalSize::new(60, 6, 8, 16),
-            Box::new(PipedTransport {
-                events: events_in,
-                commands: commands_out,
-            }),
-            ui_events,
-            Arc::default(),
-            Arc::new(Mutex::new(TerminalTheme::default_for(
-                gpui_kit::component::ThemeMode::Light,
-            ))),
-            TerminalInteraction {
+            Launch {
+                transport: Box::new(PipedTransport {
+                    events: events_in,
+                    commands: commands_out,
+                }),
+                login: LoginTyping::new(lines),
                 encoding,
-                ..TerminalInteraction::default()
+                replay: None,
+            },
+            ui_events,
+            ParserShared {
+                highlights: Arc::default(),
+                theme: Arc::new(Mutex::new(TerminalTheme::default_for(
+                    gpui_kit::component::ThemeMode::Light,
+                ))),
+                recording: Arc::default(),
+            },
+            TerminalInteraction {
+                encoding: global,
+                ..Default::default()
             },
         );
         events.send(TerminalTransportEvent::Started).unwrap();
@@ -2567,6 +3118,74 @@ mod tests {
         }
     }
 
+    /// What the transport is told to write next, two seconds at most.
+    fn next_write(commands: &mpsc::Receiver<TerminalTransportCommand>) -> Option<Vec<u8>> {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            if let Ok(TerminalTransportCommand::Write(bytes)) =
+                commands.recv_timeout(Duration::from_millis(50))
+            {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    /// 编码格式 (issue #117): a host in GBK shows its Chinese, and what is
+    /// typed, the login commands with it, goes to it in GBK.
+    #[test]
+    fn a_terminal_in_gbk_reads_and_types_gbk() {
+        let lines = ["cd 目录".to_string()];
+        let (runtime, events, commands, _ui) =
+            piped_with(&lines, Some(encoding_rs::GBK), TerminalEncoding::Utf16Le);
+        // 欢迎 and 中文, the second split between two reads.
+        events
+            .send(TerminalTransportEvent::Output(
+                b"\xbb\xb6\xd3\xad\r\n\xd6\xd0\xce".to_vec(),
+            ))
+            .unwrap();
+        events
+            .send(TerminalTransportEvent::Output(b"\xc4 $ ".to_vec()))
+            .unwrap();
+        assert!(
+            eventually(|| screen_text(&runtime).starts_with("欢迎\n中文 $")),
+            "{}",
+            screen_text(&runtime)
+        );
+        assert_eq!(
+            next_write(&commands).as_deref(),
+            Some(b"cd \xc4\xbf\xc2\xbc\r".as_slice())
+        );
+        runtime.write("ls 中文\r".as_bytes().to_vec());
+        assert_eq!(
+            next_write(&commands).as_deref(),
+            Some(b"ls \xd6\xd0\xce\xc4\r".as_slice())
+        );
+    }
+
+    #[test]
+    fn login_commands_are_typed_a_line_at_a_time_once_the_output_pauses() {
+        let lines = ["cd /srv".to_string(), "ls".to_string()];
+        let (_runtime, events, commands, _ui) = piped_typing(&lines);
+        let motd = Instant::now();
+        events
+            .send(TerminalTransportEvent::Output(b"Welcome\r\n$ ".to_vec()))
+            .unwrap();
+        assert_eq!(
+            next_write(&commands).as_deref(),
+            Some(b"cd /srv\r".as_slice())
+        );
+        assert!(motd.elapsed() >= QUIET, "{:?}", motd.elapsed());
+        // The next waits for the echo, and what the line printed, to pause.
+        let echo = Instant::now();
+        events
+            .send(TerminalTransportEvent::Output(b"cd /srv\r\n$ ".to_vec()))
+            .unwrap();
+        assert_eq!(next_write(&commands).as_deref(), Some(b"ls\r".as_slice()));
+        assert!(echo.elapsed() >= QUIET, "{:?}", echo.elapsed());
+        assert_eq!(next_write(&commands), None);
+    }
+
     const SZ_STARTS: &[u8] = b"rz\r**\x18B00000000000000\r\x8a\x11";
 
     #[test]
@@ -2582,7 +3201,7 @@ mod tests {
             .find(|event| matches!(event.kind, TerminalUiEventKind::ZmodemAsk(_)));
         assert!(matches!(
             asked.map(|event| event.kind),
-            Some(TerminalUiEventKind::ZmodemAsk(ZmodemDirection::Download))
+            Some(TerminalUiEventKind::ZmodemAsk(TransferDirection::Download))
         ));
         assert!(runtime.transferring());
         // The header is not for the screen.
@@ -2616,7 +3235,7 @@ mod tests {
             .unwrap();
         assert!(ui.iter().any(|event| matches!(
             event.kind,
-            TerminalUiEventKind::ZmodemAsk(ZmodemDirection::Download)
+            TerminalUiEventKind::ZmodemAsk(TransferDirection::Download)
         )));
         runtime
             .zmodem
@@ -2642,6 +3261,25 @@ mod tests {
             || screen_text(&runtime).contains("传输中断：连接已断开")
         ));
         assert!(eventually(|| !runtime.transferring()));
+    }
+
+    /// A connection lost under the shell says why, where an exit code
+    /// would go (issue #140).
+    #[test]
+    fn a_lost_connection_is_said_with_its_reason() {
+        let (runtime, events, _commands, ui) = piped(TerminalEncoding::Utf8);
+        events.send(TerminalTransportEvent::Started).unwrap();
+        events
+            .send(TerminalTransportEvent::Lost("连接被重置".into()))
+            .unwrap();
+        assert!(ui.iter().any(|event| matches!(
+            &event.kind,
+            TerminalUiEventKind::Failed(reason) if reason == "连接被重置"
+        )));
+        assert!(eventually(
+            || screen_text(&runtime).contains("连接已断开：连接被重置")
+        ));
+        assert!(!screen_text(&runtime).contains("退出码"));
     }
 
     #[test]

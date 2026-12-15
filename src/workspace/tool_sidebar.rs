@@ -10,7 +10,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::title_bar::FixedRem;
 use crate::app::{CatalogIcon, NewSavedTerminal, NewTerminalGroup, ToggleTool, ToolKind};
+use crate::assistant::AssistantPanel;
 use crate::docker::{Container, DockerObject, DockerPanel, ObjectSummary};
 use crate::explorer::ExplorerPanel;
 use crate::gpu::GpuPanel;
@@ -23,6 +25,7 @@ use crate::netstat::NetstatPanel;
 use crate::processes::{Process, ProcessDetails, ProcessPanel, ProcessSort};
 use crate::project::ProjectPanel;
 use crate::services::{Service, ServicePanel};
+use crate::settings::CompactMode;
 use crate::snippets::SnippetPanel;
 use crate::terminal::{ExecTarget, LocalTerminalId, RemoteTerminalId, TerminalView};
 use crate::tmux::{TmuxPanel, TmuxTable};
@@ -31,13 +34,21 @@ impl ToolKind {
     /// Whether the tool runs commands or SFTP on a channel of its own beside
     /// the terminal, which a terminal a bastion host opened cannot have.
     /// Command snippets only type into the terminal.
+    /// AI 助手 runs commands too, but in the terminal itself where nothing
+    /// else can: it is offered beside a bastion host's terminal.
     pub fn runs_commands(self) -> bool {
-        !matches!(self, ToolKind::Snippets | ToolKind::Projects)
+        !matches!(
+            self,
+            ToolKind::Snippets | ToolKind::Projects | ToolKind::Assistant
+        )
     }
 
-    /// The tools beside a local terminal, in the switch's order: 项目, its
-    /// own, first; then 命令片段, which types into any terminal.
-    pub const LOCAL: [ToolKind; 2] = [ToolKind::Projects, ToolKind::Snippets];
+    /// The tools beside a local terminal, in the switch's order: the ones it
+    /// shares with remote terminals where they are there by default,
+    /// 命令片段 first and 文件 third, so nothing moves between the two; 项目,
+    /// its own, between. The order dragged in 侧栏功能 is the remote
+    /// terminals' alone: this one stays.
+    pub const LOCAL: [ToolKind; 3] = [ToolKind::Snippets, ToolKind::Projects, ToolKind::Files];
 
     /// Whether the tool goes with local terminals alone, none beside a
     /// remote one.
@@ -54,7 +65,7 @@ impl ToolKind {
             | ToolKind::Connections
             | ToolKind::Monitor
             | ToolKind::Gpu => os.is_none_or(HostOs::is_linux),
-            ToolKind::Snippets | ToolKind::Files | ToolKind::Projects => true,
+            ToolKind::Snippets | ToolKind::Files | ToolKind::Projects | ToolKind::Assistant => true,
             // Wherever `sh` runs `docker`, `kubectl` or `tmux`: Linux, and a
             // Mac with Docker Desktop, kubectl or tmux; and bash's history
             // file wherever `sh` reads it.
@@ -70,6 +81,7 @@ impl ToolKind {
             ToolKind::Snippets => "tool-snippets",
             ToolKind::History => "tool-history",
             ToolKind::Files => "tool-files",
+            ToolKind::Assistant => "tool-assistant",
             ToolKind::Tmux => "tool-tmux",
             ToolKind::Docker => "tool-docker",
             ToolKind::Kubernetes => "tool-kubernetes",
@@ -95,12 +107,17 @@ pub struct ToolTerminal {
     /// Nothing runs beside the terminal: a link's, a Telnet host's or a
     /// serial host's.
     pub shell_only: bool,
+    /// An SSH terminal, a link's too: not Telnet or serial.
+    pub ssh: bool,
+    /// The history file 历史命令 was told to read on the host, as the host
+    /// has it now; `None` for the one the app finds.
+    pub history_file: Option<SharedString>,
     /// Runs the tools' commands on the terminal's own connection.
     pub view: WeakEntity<TerminalView>,
 }
 
 /// The terminal the right sidebar goes with: an SSH terminal, whose tools
-/// work on its host, or a local terminal, which has 项目 and 命令片段.
+/// work on its host, or a local terminal.
 #[derive(Clone, PartialEq)]
 pub enum SidebarTarget {
     Remote(ToolTerminal),
@@ -143,6 +160,8 @@ pub struct ToolSidebar {
     dispatch: FocusHandle,
     gpu: Entity<GpuPanel>,
     projects: Entity<ProjectPanel>,
+    /// AI 助手, which the workspace makes: its handlers reach it there.
+    assistant: Entity<AssistantPanel>,
     focus_handle: FocusHandle,
 }
 
@@ -151,11 +170,13 @@ impl ToolSidebar {
     /// dispatch on.
     pub fn new(
         store: Entity<HostStore>,
+        assistant: Entity<AssistantPanel>,
         dispatch: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            assistant,
             tool: ToolKind::default(),
             target: None,
             shown: false,
@@ -178,6 +199,10 @@ impl ToolSidebar {
 
     pub fn tool(&self) -> ToolKind {
         self.tool
+    }
+
+    pub fn assistant(&self) -> &Entity<AssistantPanel> {
+        &self.assistant
     }
 
     pub fn disable_kubernetes(&mut self, cx: &mut Context<Self>) {
@@ -393,6 +418,10 @@ impl ToolSidebar {
             view: terminal.view.clone(),
         });
         let showing = |tool| self.shown && self.tool == tool;
+        let assistant = showing(ToolKind::Assistant);
+        let remote = self.remote().cloned();
+        self.assistant
+            .update(cx, |panel, cx| panel.set_target(remote, assistant, cx));
         let kubernetes = showing(ToolKind::Kubernetes);
         if let Some(panel) = &self.kubernetes {
             panel.update(cx, |panel, cx| {
@@ -409,8 +438,11 @@ impl ToolSidebar {
             showing(ToolKind::Gpu),
             showing(ToolKind::Tmux),
         );
+        let history_file = self
+            .remote()
+            .and_then(|terminal| terminal.history_file.clone());
         self.history.update(cx, |panel, cx| {
-            panel.set_target(target.clone(), history, cx)
+            panel.set_target(target.clone(), history_file, history, cx)
         });
         self.tmux
             .update(cx, |panel, cx| panel.set_target(target.clone(), tmux, cx));
@@ -576,6 +608,7 @@ impl Render for ToolSidebar {
                         Some(files) => files.clone().into_any_element(),
                         None => Empty.into_any_element(),
                     },
+                    ToolKind::Assistant => self.assistant.clone().into_any_element(),
                     ToolKind::Tmux => self.tmux.clone().into_any_element(),
                     ToolKind::Docker => self.docker.clone().into_any_element(),
                     ToolKind::Kubernetes => self.kubernetes.as_ref().map_or_else(
@@ -596,7 +629,9 @@ impl Render for ToolSidebar {
 
 /// The switch at the window's right edge: a button per tool `offered` for
 /// the terminal in front, the one the sidebar is showing marked, none while it
-/// is hidden.
+/// is hidden. Window chrome, as the title bar is: laid out at its rem, so
+/// its buttons are the title bar's size at every 界面字号, and smaller with
+/// less padding in 紧凑模式 (PR #182).
 ///
 /// The workspace draws it beside the dock area rather than in the right
 /// dock, which goes off screen whole when it is hidden. The buttons do not
@@ -608,19 +643,21 @@ pub fn render_tool_switch(
     target: &FocusHandle,
     cx: &App,
 ) -> impl IntoElement {
-    v_flex()
+    let compact = CompactMode::get(cx);
+    let switch = v_flex()
         .id("tool-switch")
         .test_support()
         .flex_shrink_0()
         .h_full()
-        .p_1()
-        .gap_1()
+        .when(compact, |switch| switch.p_0p5().gap_0p5())
+        .when(!compact, |switch| switch.py_1().px_0p5().gap_1())
         .bg(cx.theme().sidebar)
         .border_l_1()
         .border_color(cx.theme().sidebar_border)
         .children(offered.iter().map(|&tool| {
             let target = target.clone();
             Button::new(tool.button_id())
+                .when(compact, |button| button.small())
                 .ghost()
                 .icon(tool.icon())
                 .selected(showing == Some(tool))
@@ -633,5 +670,6 @@ pub fn render_tool_switch(
                 .on_click(move |_, window, cx| {
                     target.dispatch_action(&ToggleTool(tool), window, cx)
                 })
-        }))
+        }));
+    FixedRem::new(switch)
 }

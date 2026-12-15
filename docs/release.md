@@ -18,7 +18,7 @@ scripts/build-dmg.sh
 
 在 [yunis-du/shell-rs](https://github.com/yunis-du/shell-rs) 启用 GitHub Actions。应用直接读取公开的 Releases，不需要登录 GitHub；因此仓库需要公开才能为用户提供应用内更新。
 
-在仓库目录之外用 minisign 生成这个分支自己的密钥：
+在仓库目录之外生成这个分支自己的 Ed25519 密钥。使用 minisign 2 时，在以下命令中加上 `-E`。
 
 ```sh
 minisign -G -p shellrs-update.pub -s shellrs-update.key
@@ -46,7 +46,7 @@ git tag -a v0.1.19 -m "Release v0.1.19"
 git push origin v0.1.19
 ```
 
-[`release` 工作流](../.github/workflows/release.yml) 校验 tag 和版本号，打包 macOS Apple Silicon / Intel 的 DMG 和更新 ZIP、Windows x64 安装版和便携 ZIP，以及 Linux x86_64 AppImage。所有构建成功后，工作流签名并校验产物，生成 `SHA256SUMS` 和签名更新清单，将它们一起发布到 [GitHub Releases](https://github.com/yunis-du/shell-rs/releases)。在 Actions 手动运行工作流只打包，可从运行详情下载产物。
+[`release` 工作流](../.github/workflows/release.yml) 校验 tag 和版本号，打包 macOS Apple Silicon / Intel 的 DMG 和更新 ZIP、Windows x64 安装版和便携 ZIP，以及 Linux x86_64 和 ARM64 的 AppImage 与便携 tar.gz。所有构建成功后，工作流签名并校验产物，生成 `SHA256SUMS` 和签名更新清单，将它们一起发布到 [GitHub Releases](https://github.com/yunis-du/shell-rs/releases)。在 Actions 手动运行工作流只打包，可从运行详情下载产物。
 
 强制更新已发布的 tag 时，如果对应 Release 允许修改，工作流会更新同一个 Release 的说明和产物，并最后上传更新清单。同版本重发不会向已经安装该版本的用户提示更新。
 

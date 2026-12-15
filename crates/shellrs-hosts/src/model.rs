@@ -112,7 +112,9 @@ pub enum Route {
     Direct,
     /// Through other saved hosts, one after another: this machine logs in to
     /// the first, which opens a channel to the second, and so on to the
-    /// host. Only this list counts; a jump host's own route does not.
+    /// host. Only this list counts, and of the jump hosts' own routes only
+    /// the first one's proxy or proxy command, as it is reached from this
+    /// machine (issue #175); a jump host's own jump hosts do not.
     ///
     /// `None` is a jump host that has been deleted. It stays in its place
     /// so that the host fails to connect, saying why, rather than quietly
@@ -120,6 +122,10 @@ pub enum Route {
     Jump(Vec<Option<HostId>>),
     /// Through an HTTP or SOCKS5 proxy.
     Proxy(ProxySettings),
+    /// Through an external command whose stdin and stdout carry the
+    /// connection's bytes, OpenSSH's `ProxyCommand` (`ncat`, `cloudflared
+    /// access ssh`, `tailcat ssh`, …).
+    ProxyCommand(ProxyCommandSettings),
 }
 
 impl Route {
@@ -169,6 +175,24 @@ impl ProxySettings {
         self.user
             .as_ref()
             .map(|user| SecretRef::proxy(user.as_ref(), self.host.as_ref(), self.port))
+    }
+}
+
+/// The command a host connects through, OpenSSH's `ProxyCommand`: an
+/// external process whose stdin and stdout carry the connection's bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProxyCommandSettings {
+    /// The command line, with `%h` (address), `%p` (port) and `%r` (user)
+    /// still to be expanded for the host being reached.
+    pub command: SharedString,
+}
+
+impl ProxyCommandSettings {
+    pub fn new(command: impl Into<SharedString>) -> Self {
+        Self {
+            command: command.into(),
+        }
     }
 }
 
@@ -343,8 +367,9 @@ pub struct Host {
     pub address: SharedString,
     pub port: u16,
     /// The user it logs in as. For a host using a credential this is the
-    /// credential's user, which the store keeps in step. A Telnet host's
-    /// may be empty: its device asks only for a password.
+    /// credential's user, which the store keeps in step, unless the host
+    /// names another to log in as with it. A Telnet host's may be empty:
+    /// its device asks only for a password.
     pub user: SharedString,
     /// How a host logs in on its own. A host using a credential keeps
     /// the default here. For a Telnet host, [`AuthKind::Password`] is 自动登录
@@ -353,11 +378,42 @@ pub struct Host {
     pub auth: AuthKind,
     /// The credential it logs in with instead of `auth`, if any.
     pub credential: Option<CredentialId>,
+    /// Whether `user` is the credential's, following it as it changes,
+    /// rather than one the host form names to log in as with the
+    /// credential (issue #112). Never without a credential; the store sets
+    /// it.
+    pub user_from_credential: bool,
     /// How a connection reaches it.
     pub route: Route,
     pub group: Option<GroupId>,
     /// Whatever the user wants to remember about it; empty for none.
     pub notes: SharedString,
+    /// The one-time codes it fills in, for an SSH host that does; `None`
+    /// for every other. The secret they come from is in the keychain
+    /// ([`Self::totp_secret`]).
+    pub totp: Option<TotpSettings>,
+    /// What an SSH host's terminal types once logged in, a line at a time
+    /// (issue #138); empty for nothing, and always for every other host.
+    pub login_commands: SharedString,
+    /// 允许旧算法: an SSH host also offers its server the old ciphers and
+    /// key exchanges OpenSSH has dropped, last (issue #4). Never another
+    /// host.
+    pub legacy_algorithms: bool,
+    /// What a Telnet host types once logged in, as rules (issue #188), in
+    /// order; empty for nothing, and always for every other host. What a
+    /// hidden rule sends is in the keychain ([`Self::login_rule_secret`]).
+    pub login_rules: Vec<LoginRule>,
+    /// What the Backspace key sends in its terminal.
+    pub backspace: Backspace,
+    /// 编码格式: what its terminal reads and types in.
+    pub charset: Charset,
+    /// How its terminal spreads out text sent in one go.
+    pub send_delay: SendDelay,
+    /// 网络设备 / 受限 Shell: an SSH host's terminal opens its shell and
+    /// nothing beside it, no system probe and no commands of the right
+    /// sidebar, for a switch or firewall that hangs or hangs up on another
+    /// channel (issue #102). Never another host.
+    pub shell_only: bool,
     /// Order among hosts in the same group.
     pub sort_order: i64,
     /// Detected on every successful connection and persisted, so the tree can
@@ -374,6 +430,23 @@ pub struct Host {
     /// until then: the app's setting decides. Written by the sidebar, never
     /// by the host form.
     pub directory_follow: Option<bool>,
+    /// 同步浏览 in the host's SFTP tabs as the user last switched it: the
+    /// next tab of the host starts with it. Off until switched on. Written
+    /// by the SFTP tab, never by the host form, and not synced: browsing
+    /// follows this computer's folders.
+    pub sync_browsing: bool,
+    /// Whether the 状态 tab shows the host (在状态页中显示). Off until the
+    /// user puts it there. Written by the tab and the host's menu, never by
+    /// the host form, and not synced: each computer watches its own choice
+    /// of hosts. Only an SSH host is shown, whatever this says.
+    pub status_shown: bool,
+    /// The history file 历史命令 reads on an SSH host, as the user picked
+    /// it among those the host has (`~/.zhistory`); `None` for the one the
+    /// app finds. Only ever one [`shellrs_sync::is_history_file`] takes,
+    /// for it goes into a command run on the host. Written by 历史命令,
+    /// never by the host form, and synced: the file is the host's, whatever
+    /// computer reads it.
+    pub history_file: Option<SharedString>,
     /// When the user last changed what syncs of it, in milliseconds since
     /// the epoch; 0 for a host sync brought. `os` and the like are not
     /// edits.
@@ -381,6 +454,12 @@ pub struct Host {
 }
 
 impl Host {
+    /// Whether 状态 can read the host: an SSH host that runs commands, not
+    /// a network device or restricted shell (`shell_only`).
+    pub fn can_show_status(&self) -> bool {
+        self.is_ssh() && !self.shell_only
+    }
+
     /// A host with a fresh [`PublicId`]. The store makes sure it is not
     /// one another host already has.
     pub fn new(id: HostId, draft: HostDraft) -> Self {
@@ -394,13 +473,25 @@ impl Host {
             user: draft.user,
             auth: draft.auth,
             credential: draft.credential,
+            user_from_credential: false,
             route: draft.route,
             group: draft.group,
             notes: draft.notes,
+            totp: draft.totp,
+            login_commands: draft.login_commands,
+            legacy_algorithms: draft.legacy_algorithms,
+            login_rules: draft.login_rules,
+            backspace: draft.backspace,
+            charset: draft.charset,
+            send_delay: draft.send_delay,
+            shell_only: draft.shell_only,
             sort_order: 0,
             os: None,
             sidebar_tool: None,
             directory_follow: None,
+            sync_browsing: false,
+            status_shown: false,
+            history_file: None,
             edited_ms: 0,
         }
     }
@@ -441,6 +532,32 @@ impl Host {
         SecretRef::password(self.user.as_ref(), self.address.as_ref(), self.port)
     }
 
+    /// Where the secret of this host's one-time codes lives in the
+    /// keychain: keyed by the host, so it stays whoever the host logs in
+    /// as, and a copy of the host gets one of its own.
+    pub fn totp_secret(&self) -> SecretRef {
+        SecretRef::totp(self.public_id.as_str())
+    }
+
+    /// Where what the login rule `rule` sends hidden lives in the keychain:
+    /// keyed by the host and the rule, so a copy of the host gets its own.
+    pub fn login_rule_secret(&self, rule: &str) -> SecretRef {
+        SecretRef::login_rule(self.public_id.as_str(), rule)
+    }
+
+    /// The keychain entries of what its login rules send hidden, for a
+    /// Telnet host that has such rules.
+    pub fn hidden_rule_secrets(&self) -> Vec<SecretRef> {
+        if !self.protocol.is_telnet() {
+            return Vec::new();
+        }
+        self.login_rules
+            .iter()
+            .filter(|rule| rule.hidden)
+            .map(|rule| self.login_rule_secret(&rule.id))
+            .collect()
+    }
+
     /// The editable fields, for pre-filling the host form.
     pub fn draft(&self) -> HostDraft {
         HostDraft {
@@ -454,7 +571,200 @@ impl Host {
             route: self.route.clone(),
             group: self.group,
             notes: self.notes.clone(),
+            totp: self.totp.clone(),
+            login_commands: self.login_commands.clone(),
+            legacy_algorithms: self.legacy_algorithms,
+            login_rules: self.login_rules.clone(),
+            backspace: self.backspace,
+            charset: self.charset,
+            send_delay: self.send_delay,
+            shell_only: self.shell_only,
         }
+    }
+
+    /// The lines its terminal types once logged in, in order; none for a
+    /// host that types nothing. A blank line between two is an Enter.
+    pub fn login_lines(&self) -> Vec<String> {
+        if !self.is_ssh() {
+            return Vec::new();
+        }
+        self.login_commands.lines().map(str::to_owned).collect()
+    }
+}
+
+/// A host that fills in the one-time codes its server asks for when it
+/// logs in (TOTP: six digits, a new one every 30 seconds), with a secret in
+/// the keychain. SSH only: the server asks in keyboard-interactive
+/// questions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TotpSettings {
+    /// What the server's question says, matched without regard to case;
+    /// `None` for the usual wordings, such as `Verification code`.
+    pub prompt: Option<SharedString>,
+}
+
+/// One of a Telnet host's login rules (issue #188, as SecureCRT's and
+/// Xshell's expect and send): once its terminal shows `expect`, type `send`
+/// and Enter. They run in order, from when 自动登录 is done (or the
+/// connection is up, without it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginRule {
+    /// Names the rule's keychain entry when it is hidden: 1 to 16 letters
+    /// and digits, none of the host's other rules'. Kept through edits,
+    /// moves and copies of the host.
+    pub id: SharedString,
+    /// What to wait for, matched anywhere in the output since the rule
+    /// before, without regard to case; empty to wait for the output to
+    /// pause.
+    pub expect: SharedString,
+    /// What to type before Enter; empty for Enter alone, and always for a
+    /// hidden rule, whose is in the keychain.
+    pub send: SharedString,
+    /// Whether what it types is a secret (an `enable` password), kept in
+    /// the keychain and never shown.
+    pub hidden: bool,
+}
+
+impl LoginRule {
+    const ID_LEN: usize = 8;
+
+    /// A rule with a new id.
+    pub fn new(
+        expect: impl Into<SharedString>,
+        send: impl Into<SharedString>,
+        hidden: bool,
+    ) -> Self {
+        let id: String = rand::rng()
+            .sample_iter(&Alphanumeric)
+            .take(Self::ID_LEN)
+            .map(char::from)
+            .collect();
+        Self {
+            id: id.into(),
+            expect: expect.into(),
+            send: send.into(),
+            hidden,
+        }
+    }
+
+    /// Whether it does nothing: a row of the form left blank.
+    fn is_blank(&self) -> bool {
+        !self.hidden && self.expect.trim().is_empty() && self.send.is_empty()
+    }
+}
+
+/// What the Backspace key sends in a host's terminal: DEL, as most
+/// terminals do, or Ctrl+H, which some network devices want (an H3C switch
+/// reached with old algorithms, issue #102).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Backspace {
+    #[default]
+    Delete,
+    ControlH,
+}
+
+impl Backspace {
+    pub const ALL: [Backspace; 2] = [Backspace::Delete, Backspace::ControlH];
+
+    /// How the database and sync spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Delete => "delete",
+            Self::ControlH => "control-h",
+        }
+    }
+
+    pub fn from_stored(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|backspace| backspace.as_str() == text)
+    }
+
+    /// The byte the key sends.
+    pub fn byte(self) -> u8 {
+        match self {
+            Self::Delete => 0x7f,
+            Self::ControlH => 0x08,
+        }
+    }
+}
+
+/// 编码格式: the character encoding a host's terminal reads and types in,
+/// as Xshell and SecureCRT have one per session. UTF-8, the default, for
+/// nearly every server; the others for older systems and devices set up
+/// in a national one (a Chinese one in GBK, issue #117).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Charset {
+    #[default]
+    Utf8,
+    Gbk,
+    Big5,
+    ShiftJis,
+    EucJp,
+}
+
+impl Charset {
+    pub const ALL: [Charset; 5] = [
+        Charset::Utf8,
+        Charset::Gbk,
+        Charset::Big5,
+        Charset::ShiftJis,
+        Charset::EucJp,
+    ];
+
+    /// How the database and sync spell it: the encoding's WHATWG label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf-8",
+            Self::Gbk => "gbk",
+            Self::Big5 => "big5",
+            Self::ShiftJis => "shift_jis",
+            Self::EucJp => "euc-jp",
+        }
+    }
+
+    pub fn from_stored(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|charset| charset.as_str() == text)
+    }
+}
+
+/// 行延迟 and 字符延迟, as Xshell and SecureCRT have them: how a host's
+/// terminal sends text that goes in one go (a paste, the compose pane, a
+/// snippet), for a network device that drops what comes faster than it
+/// reads, such as a switch on a serial console. Both zero, the default, it
+/// all goes at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SendDelay {
+    /// Milliseconds after a line's Enter before the next line.
+    pub line_ms: u32,
+    /// Milliseconds between two characters of a line.
+    pub character_ms: u32,
+}
+
+impl SendDelay {
+    pub const MAX_LINE_MS: u32 = 10_000;
+    pub const MAX_CHARACTER_MS: u32 = 1_000;
+
+    pub fn new(line_ms: u32, character_ms: u32) -> Self {
+        Self {
+            line_ms,
+            character_ms,
+        }
+    }
+
+    /// No waits: the text goes in one write.
+    pub fn is_none(self) -> bool {
+        self == Self::default()
+    }
+
+    /// Each wait within what the app takes.
+    pub fn clamped(self) -> Self {
+        Self::new(
+            self.line_ms.min(Self::MAX_LINE_MS),
+            self.character_ms.min(Self::MAX_CHARACTER_MS),
+        )
     }
 }
 
@@ -524,6 +834,21 @@ pub struct HostDraft {
     pub route: Route,
     pub group: Option<GroupId>,
     pub notes: SharedString,
+    pub totp: Option<TotpSettings>,
+    /// See [`Host::login_commands`].
+    pub login_commands: SharedString,
+    /// See [`Host::legacy_algorithms`].
+    pub legacy_algorithms: bool,
+    /// See [`Host::login_rules`].
+    pub login_rules: Vec<LoginRule>,
+    /// See [`Host::backspace`].
+    pub backspace: Backspace,
+    /// See [`Host::charset`].
+    pub charset: Charset,
+    /// See [`Host::send_delay`].
+    pub send_delay: SendDelay,
+    /// See [`Host::shell_only`].
+    pub shell_only: bool,
 }
 
 impl HostDraft {
@@ -546,6 +871,14 @@ impl HostDraft {
             route: Route::Direct,
             group,
             notes: SharedString::default(),
+            totp: None,
+            login_commands: SharedString::default(),
+            legacy_algorithms: false,
+            login_rules: Vec::new(),
+            backspace: Backspace::Delete,
+            charset: Charset::Utf8,
+            send_delay: SendDelay::default(),
+            shell_only: false,
         }
     }
 
@@ -576,8 +909,9 @@ impl HostDraft {
         }
     }
 
-    /// Log in with a saved credential instead of `auth`. The store takes the
-    /// user name from the credential when the draft is saved.
+    /// Log in with a saved credential instead of `auth`. A draft whose user
+    /// is empty, or the credential's, logs in as the credential's user and
+    /// follows it; any other user logs in as that one with the credential.
     pub fn with_credential(mut self, credential: CredentialId) -> Self {
         self.credential = Some(credential);
         self
@@ -594,6 +928,52 @@ impl HostDraft {
         self
     }
 
+    /// Fill in one-time codes, for an SSH host.
+    pub fn with_totp(mut self, totp: Option<TotpSettings>) -> Self {
+        self.totp = totp;
+        self
+    }
+
+    /// Type `commands` into the terminal once logged in, for an SSH host:
+    /// as typed in a form, without the blank lines around them.
+    pub fn with_login_commands(mut self, commands: &str) -> Self {
+        self.login_commands = tidy_commands(commands).into();
+        self
+    }
+
+    /// Also offer the old algorithms, for an SSH host.
+    pub fn with_legacy_algorithms(mut self, allowed: bool) -> Self {
+        self.legacy_algorithms = allowed;
+        self
+    }
+
+    /// Type as `rules` say once logged in, for a Telnet host.
+    pub fn with_login_rules(mut self, rules: Vec<LoginRule>) -> Self {
+        self.login_rules = rules;
+        self
+    }
+
+    pub fn with_backspace(mut self, backspace: Backspace) -> Self {
+        self.backspace = backspace;
+        self
+    }
+
+    pub fn with_charset(mut self, charset: Charset) -> Self {
+        self.charset = charset;
+        self
+    }
+
+    pub fn with_send_delay(mut self, send_delay: SendDelay) -> Self {
+        self.send_delay = send_delay;
+        self
+    }
+
+    /// Open the shell alone, for an SSH host.
+    pub fn with_shell_only(mut self, shell_only: bool) -> Self {
+        self.shell_only = shell_only;
+        self
+    }
+
     /// The keychain entry this draft would log in with. Matches
     /// [`Host::password_secret`] once the draft is applied.
     pub fn password_secret(&self) -> SecretRef {
@@ -602,7 +982,8 @@ impl HostDraft {
 
     /// The draft with surrounding blanks removed, an empty name taken as
     /// the address and an empty user name as [`super::DEFAULT_USER`] (a
-    /// Telnet host may have none), or the first thing wrong with it,
+    /// Telnet host may have none; one using a credential takes the
+    /// credential's), or the first thing wrong with it,
     /// in the order the host form checks. What the form cannot leave out
     /// of a draft (a credential to pick, a proxy password without a user)
     /// is the caller's to check.
@@ -615,6 +996,22 @@ impl HostDraft {
         if let Protocol::Telnet(settings) = &mut self.protocol {
             settings.user_prompt = settings.user_prompt.trim().to_string().into();
             settings.password_prompt = settings.password_prompt.trim().to_string().into();
+            // The codes are asked in SSH's questions only, only an SSH
+            // host's terminal types what it is told to, and only SSH has
+            // algorithms to agree on. A Telnet host's jump hosts have their
+            // own.
+            self.totp = None;
+            self.login_commands = SharedString::default();
+            self.legacy_algorithms = false;
+            self.shell_only = false;
+        } else {
+            // Only a Telnet host logs in by what its terminal shows.
+            self.login_rules = Vec::new();
+        }
+        self.login_rules = tidy_rules(std::mem::take(&mut self.login_rules));
+        if let Some(totp) = &mut self.totp {
+            let prompt = totp.prompt.as_deref().map(str::trim).unwrap_or_default();
+            totp.prompt = (!prompt.is_empty()).then(|| prompt.to_string().into());
         }
         if self.address.is_empty() {
             return Err(HostDraftError::Address);
@@ -626,7 +1023,7 @@ impl HostDraft {
             return Err(HostDraftError::Port);
         }
         let user = self.user.trim();
-        self.user = if user.is_empty() && !self.protocol.is_telnet() {
+        self.user = if user.is_empty() && !self.protocol.is_telnet() && self.credential.is_none() {
             super::DEFAULT_USER.into()
         } else {
             user.to_string().into()
@@ -649,8 +1046,20 @@ impl HostDraft {
                 let user = proxy.user.as_deref().map(str::trim).unwrap_or_default();
                 proxy.user = (!user.is_empty()).then(|| user.to_string().into());
             }
+            // An SSH login's, as in OpenSSH.
+            Route::ProxyCommand(_) if self.protocol.is_telnet() => {
+                return Err(HostDraftError::ProxyCommandNeedsSsh);
+            }
+            Route::ProxyCommand(proxy) => {
+                proxy.command = proxy.command.trim().to_string().into();
+                if proxy.command.is_empty() {
+                    return Err(HostDraftError::ProxyCommand);
+                }
+            }
         }
         self.notes = self.notes.trim().to_string().into();
+        self.login_commands = tidy_commands(&self.login_commands).into();
+        self.send_delay = self.send_delay.clamped();
         Ok(self)
     }
 
@@ -669,7 +1078,52 @@ impl HostDraft {
             self.name.clone()
         };
         let notes = self.notes.trim().to_string();
-        Ok(Self::serial(name, self.address, settings, self.group).with_notes(notes))
+        Ok(Self::serial(name, self.address, settings, self.group)
+            .with_notes(notes)
+            .with_backspace(self.backspace)
+            .with_charset(self.charset)
+            .with_send_delay(self.send_delay.clamped()))
+    }
+}
+
+/// Rules as the form took them: no blank rows, what to wait for without
+/// blanks around it, nothing in what a hidden rule sends, and an id of its
+/// own for each.
+fn tidy_rules(rules: Vec<LoginRule>) -> Vec<LoginRule> {
+    let mut tidy: Vec<LoginRule> = Vec::with_capacity(rules.len());
+    for mut rule in rules {
+        if rule.is_blank() {
+            continue;
+        }
+        rule.expect = rule.expect.trim().to_string().into();
+        if rule.hidden {
+            rule.send = SharedString::default();
+        }
+        let taken = |id: &SharedString| tidy.iter().any(|other| &other.id == id);
+        if !shellrs_sync::is_rule_id(&rule.id) || taken(&rule.id) {
+            loop {
+                let fresh = LoginRule::new("", "", false).id;
+                if !taken(&fresh) {
+                    rule.id = fresh;
+                    break;
+                }
+            }
+        }
+        tidy.push(rule);
+    }
+    tidy
+}
+
+/// Commands to type as the form took them: one line end, and none of the
+/// blank lines around them. A line keeps its own spaces: one in front
+/// keeps a command out of the shell's history, as some set it to.
+fn tidy_commands(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = text.split('\n').collect();
+    let typed = |line: &&str| !line.trim().is_empty();
+    match (lines.iter().position(typed), lines.iter().rposition(typed)) {
+        (Some(first), Some(last)) => lines[first..=last].join("\n"),
+        _ => String::new(),
     }
 }
 
@@ -691,6 +1145,9 @@ pub enum HostDraftError {
     DeletedJumpHost,
     ProxyAddress,
     ProxyPort,
+    ProxyCommand,
+    /// A proxy command is an SSH host's way only.
+    ProxyCommandNeedsSsh,
 }
 
 #[cfg(test)]
@@ -757,6 +1214,82 @@ mod tests {
             .validated()
             .unwrap_err();
         assert_eq!(error, HostDraftError::Baud);
+    }
+
+    #[test]
+    fn only_an_ssh_host_allows_old_algorithms() {
+        let ssh = HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None)
+            .with_legacy_algorithms(true)
+            .validated()
+            .unwrap();
+        assert!(ssh.legacy_algorithms);
+        assert!(Host::new(HostId(1), ssh.clone()).draft().legacy_algorithms);
+        let telnet = HostDraft::telnet("switch", "10.0.0.5", 23, None)
+            .with_legacy_algorithms(true)
+            .validated()
+            .unwrap();
+        assert!(!telnet.legacy_algorithms);
+        let serial = HostDraft::serial("console", "COM3", SerialSettings::default(), None)
+            .with_legacy_algorithms(true)
+            .validated()
+            .unwrap();
+        assert!(!serial.legacy_algorithms);
+    }
+
+    #[test]
+    fn login_commands_lose_the_blank_lines_around_them_and_stay_with_ssh() {
+        let ssh = |commands: &str| {
+            HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None)
+                .with_login_commands(commands)
+                .validated()
+                .unwrap()
+                .login_commands
+        };
+        assert_eq!(
+            ssh("\r\n  \r\ncd /srv/app\r\n\r\n source .env  \r\n\n").as_ref(),
+            "cd /srv/app\n\n source .env  "
+        );
+        assert_eq!(ssh(" \n\t\n").as_ref(), "");
+        let host = Host::new(
+            HostId(1),
+            HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None)
+                .with_login_commands(&ssh("sudo -i\n\ncd /srv")),
+        );
+        assert_eq!(host.login_lines(), ["sudo -i", "", "cd /srv"]);
+
+        // Only an SSH host's terminal types them.
+        let telnet = HostDraft::telnet("switch", "10.0.0.5", 23, None)
+            .with_login_commands("enable")
+            .validated()
+            .unwrap();
+        assert_eq!(telnet.login_commands.as_ref(), "");
+        let serial = HostDraft::serial("console", "COM3", SerialSettings::default(), None)
+            .with_login_commands("ls")
+            .validated()
+            .unwrap();
+        assert_eq!(serial.login_commands.as_ref(), "");
+    }
+
+    #[test]
+    fn a_proxy_command_is_trimmed_and_only_an_ssh_hosts() {
+        let route = |command: &str| Route::ProxyCommand(ProxyCommandSettings::new(command));
+        let ssh = HostDraft::new("app", "10.0.0.5", 22, "deploy", AuthKind::NoPassword, None)
+            .with_route(route("  nc %h %p \n"))
+            .validated()
+            .unwrap();
+        assert_eq!(ssh.route, route("nc %h %p"));
+        assert_eq!(
+            HostDraft::new("app", "10.0.0.5", 22, "deploy", AuthKind::NoPassword, None)
+                .with_route(route("  "))
+                .validated(),
+            Err(HostDraftError::ProxyCommand)
+        );
+        assert_eq!(
+            HostDraft::telnet("switch", "10.0.0.5", 23, None)
+                .with_route(route("nc %h %p"))
+                .validated(),
+            Err(HostDraftError::ProxyCommandNeedsSsh)
+        );
     }
 
     #[test]

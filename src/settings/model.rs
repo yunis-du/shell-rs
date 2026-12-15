@@ -1,19 +1,24 @@
 use gpui_kit::component::ThemeMode;
 use gpui_kit::{SharedString, WindowAppearance};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use crate::sync::SyncLocation;
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use crate::app::{ShortcutOverrides, ToolKind};
-use crate::explorer::{FileIconStyle, FileSizeFormat, ShowHiddenFiles};
+use crate::explorer::{
+    ExternalEditor, FileIconStyle, FileSizeFormat, LocalFolders, QueueHeights, SftpPaneLayout,
+    ShowHiddenFiles,
+};
 use crate::i18n::t;
+use crate::network::{NetworkSettings, ProxyMode};
 use crate::sftp::{DEFAULT_PARALLEL_TRANSFERS, PARALLEL_TRANSFERS_RANGE};
 use crate::terminal::{
-    DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, FONT_SIZE_RANGE, HighlightRule, LINE_HEIGHT_RANGE,
-    RightClick, TerminalCursorStyle, TerminalEncoding, TerminalInteraction, TerminalTheme,
-    default_rules,
+    ClickAction, DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, FONT_SIZE_RANGE, HighlightRule,
+    LINE_HEIGHT_RANGE, TerminalCursorStyle, TerminalEncoding, TerminalInteraction, TerminalTheme,
+    are_former_examples, default_rules,
 };
 use crate::update::Channel;
 
@@ -29,6 +34,8 @@ pub struct AppSettings {
     pub interface: InterfaceSettings,
     /// 外观 → 终端主题.
     pub terminal_theme: TerminalThemeSettings,
+    /// 外观 → 浅色背景图, 深色背景图.
+    pub terminal_background: TerminalBackgroundSettings,
     pub terminal_font: TerminalFontSettings,
     /// 终端 → 终端交互.
     pub terminal_interaction: TerminalInteraction,
@@ -47,6 +54,10 @@ pub struct AppSettings {
     /// 撰写窗格 below the terminals, switched from its shortcut and the
     /// terminal's context menu: shown while true. 命令广播 shows it anyway.
     pub compose_pane: bool,
+    /// 显示主机详情, switched from the button beside the host search: while
+    /// true the host tree shows each host's address and notes under its
+    /// name.
+    pub host_details: bool,
     /// 终端 → 本地终端.
     pub local_terminal: LocalTerminalSettings,
     pub external_cli: ExternalCliSettings,
@@ -63,20 +74,192 @@ pub struct AppSettings {
     pub transfers: TransferSettings,
     /// SFTP → 图标风格.
     pub file_icon_style: FileIconStyle,
+    /// SFTP → 左右分栏顺序.
+    pub sftp_pane_layout: SftpPaneLayout,
     /// SFTP → 文件侧栏.
     pub file_sidebar: FileSidebarSettings,
+    /// SFTP → 打开文件 → 外部编辑器.
+    pub external_editor: ExternalEditor,
+    /// SFTP → 本地目录, and the folder last chosen for a download, which
+    /// the download question keeps.
+    pub local_folders: LocalFolders,
+    /// How tall the user last dragged the transfer queue, in the tabs and
+    /// in the sidebar's 文件.
+    pub queue_heights: QueueHeights,
     /// 终端 → 通知.
     pub notifications: NotificationSettings,
     /// 关键字高亮.
     pub terminal_highlight: TerminalHighlightSettings,
     /// 应用 → 窗口.
     pub window: WindowSettings,
+    /// 应用 → 网络.
+    pub network: NetworkSettings,
     /// 应用 → 应用锁: zero disables locking after inactivity.
     pub app_lock_idle_minutes: u32,
     /// Keep the external CLI available behind the password gate, if enabled.
     pub app_lock_allow_cli: bool,
     /// 键盘快捷键: what the user changed of them.
     pub shortcuts: ShortcutOverrides,
+    /// AI 助手: this device's own choices; the model services sync, these
+    /// do not.
+    pub assistant: AssistantSettings,
+    /// 状态: whether its tab was open, and how its cards were turned.
+    pub status: StatusPageSettings,
+}
+
+/// 状态's own: the hosts it shows are kept with them, in the host store.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatusPageSettings {
+    /// The tab was open when the app quit: the next launch opens it again.
+    pub open: bool,
+    /// What the cards' rings show, turned by clicking one, for every card.
+    pub rings: StatusRings,
+    /// Whose cards show: every host's, or one top-level group's.
+    pub group: StatusGroupFilter,
+}
+
+/// The tabs over 状态's cards: all of them, the hosts of one top-level group
+/// (its subgroups' too), or those in no group. A group gone, or with no host
+/// left on the page, shows all.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusGroupFilter {
+    #[default]
+    All,
+    Ungrouped,
+    /// By the group's sync id, which no edit changes.
+    Group(String),
+}
+
+/// Which side of each ring a card shows: the usual one, or what turning it
+/// gives. The same on every card, as on the phones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatusRings {
+    /// The load average in place of the CPU.
+    pub load: bool,
+    /// The swap space in place of the memory.
+    pub swap: bool,
+    /// How busy the busiest disk is in place of the main disk's space.
+    pub disk_busy: bool,
+}
+
+/// AI 助手's settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssistantSettings {
+    /// 启用 AI 助手: off until the user turns it on. Off, the panel beside
+    /// an SSH terminal only says where to set it up and turn it on.
+    pub enabled: bool,
+    /// The model service a new conversation uses, by its public id; the
+    /// first in the list when it is `None` or names one that is gone.
+    pub provider: Option<String>,
+    /// Which of that service's models, by name; its first when it is
+    /// `None` or names one the service no longer lists.
+    pub model: Option<String>,
+    /// 批准方式, for a conversation that has none of its own.
+    pub approval: AssistantApproval,
+    /// 执行方式, for a conversation that has none of its own.
+    pub run_in: AssistantRunIn,
+}
+
+/// 批准方式: how commands and file reads are approved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantApproval {
+    /// 请求批准: every call is asked about.
+    Ask,
+    /// 帮我批准: only those marked dangerous are asked about.
+    #[default]
+    ApproveForMe,
+    /// 完全访问权限: nothing is asked about.
+    FullAccess,
+}
+
+impl AssistantApproval {
+    pub fn core(self) -> shellrs_assistant::Approval {
+        match self {
+            Self::Ask => shellrs_assistant::Approval::Ask,
+            Self::ApproveForMe => shellrs_assistant::Approval::ApproveForMe,
+            Self::FullAccess => shellrs_assistant::Approval::FullAccess,
+        }
+    }
+
+    pub fn of(approval: shellrs_assistant::Approval) -> Self {
+        match approval {
+            shellrs_assistant::Approval::Ask => Self::Ask,
+            shellrs_assistant::Approval::ApproveForMe => Self::ApproveForMe,
+            shellrs_assistant::Approval::FullAccess => Self::FullAccess,
+        }
+    }
+
+    /// What the choice does, under its name.
+    pub fn description(self) -> SharedString {
+        match self {
+            Self::Ask => t!("settings.assistant.approval.ask_description"),
+            Self::ApproveForMe => t!("settings.assistant.approval.approve_for_me_description"),
+            Self::FullAccess => t!("settings.assistant.approval.full_access_description"),
+        }
+    }
+}
+
+impl Choice for AssistantApproval {
+    const ALL: &'static [Self] = &[Self::Ask, Self::ApproveForMe, Self::FullAccess];
+
+    fn key(self) -> &'static str {
+        self.core().key()
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::Ask => t!("settings.assistant.approval.ask"),
+            Self::ApproveForMe => t!("settings.assistant.approval.approve_for_me"),
+            Self::FullAccess => t!("settings.assistant.approval.full_access"),
+        }
+    }
+}
+
+/// 执行方式: where the assistant's commands run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantRunIn {
+    /// 后台执行: on a channel of its own beside the terminal.
+    #[default]
+    Background,
+    /// 在终端中执行: typed into the terminal.
+    Terminal,
+}
+
+impl AssistantRunIn {
+    pub fn core(self) -> shellrs_assistant::RunIn {
+        match self {
+            Self::Background => shellrs_assistant::RunIn::Background,
+            Self::Terminal => shellrs_assistant::RunIn::Terminal,
+        }
+    }
+
+    pub fn of(run_in: shellrs_assistant::RunIn) -> Self {
+        match run_in {
+            shellrs_assistant::RunIn::Background => Self::Background,
+            shellrs_assistant::RunIn::Terminal => Self::Terminal,
+        }
+    }
+}
+
+impl Choice for AssistantRunIn {
+    const ALL: &'static [Self] = &[Self::Background, Self::Terminal];
+
+    fn key(self) -> &'static str {
+        self.core().key()
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::Background => t!("settings.assistant.run_in.background"),
+            Self::Terminal => t!("settings.assistant.run_in.terminal"),
+        }
+    }
 }
 
 /// What 界面字号 offers, in pixels.
@@ -92,23 +275,36 @@ pub struct InterfaceSettings {
     /// 界面字号: the base font in pixels, which the interface's text and
     /// spacing follow. Terminals have their own.
     pub font_size: f32,
+    /// 紧凑模式: a shorter title bar and status bar, a narrower tool switch
+    /// and small buttons in them, so the terminal gets more of the window.
+    /// Off until the user turns it on.
+    pub compact_mode: bool,
+    /// 使用系统标题栏 (issue #196, Linux only): the desktop draws the
+    /// windows' title bars and buttons, ShellRS's title bar a row below.
+    /// Off: ShellRS draws its own frame, in its theme.
+    pub system_title_bar: bool,
 }
 
 impl Default for InterfaceSettings {
     fn default() -> Self {
         Self {
             font_size: DEFAULT_INTERFACE_FONT_SIZE,
+            compact_mode: false,
+            system_title_bar: false,
         }
     }
 }
 
 /// The left and right sidebars' widths in pixels as the user dragged
 /// them: `None` for one at its default width, which the workspace knows.
+/// The right sidebar has two: AI 助手 is wider, for a conversation, and
+/// keeps its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SidebarWidths {
     pub left: Option<f32>,
     pub right: Option<f32>,
+    pub assistant: Option<f32>,
 }
 
 impl SidebarWidths {
@@ -126,6 +322,7 @@ impl SidebarWidths {
         Self {
             left: width(self.left),
             right: width(self.right),
+            assistant: width(self.assistant),
         }
     }
 }
@@ -172,24 +369,55 @@ impl Default for FileSidebarSettings {
 /// tool added later comes with its own default, and a key this version does
 /// not know (a newer one's tool) is kept for the version that does. A value
 /// that is not a yes or no is dropped on its own.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct SidebarTools(BTreeMap<String, bool>);
+///
+/// `order` is how the user lined the tools up by dragging them in 侧栏功能,
+/// first to last, kept only while it differs from `ToolKind::ALL`'s, so an
+/// unchanged page writes none and a file from before the feature reads the
+/// same as always.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SidebarTools {
+    tools: BTreeMap<String, bool>,
+    order: Vec<String>,
+}
+
+impl Serialize for SidebarTools {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer
+            .serialize_map(Some(self.tools.len() + usize::from(!self.order.is_empty())))?;
+        for (key, shown) in &self.tools {
+            map.serialize_entry(key, shown)?;
+        }
+        if !self.order.is_empty() {
+            map.serialize_entry("order", &self.order)?;
+        }
+        map.end()
+    }
+}
 
 impl<'de> Deserialize<'de> for SidebarTools {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let values = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
-        Ok(Self(
-            values
-                .into_iter()
-                .filter_map(|(key, value)| Some((key, value.as_bool()?)))
-                .collect(),
-        ))
+        let mut this = Self::default();
+        for (key, value) in values {
+            if key == "order" {
+                this.order = value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|tool| tool.as_str().map(str::to_owned))
+                    .collect();
+            } else if let Some(shown) = value.as_bool() {
+                this.tools.insert(key, shown);
+            }
+        }
+        Ok(this)
     }
 }
 
 impl SidebarTools {
     pub fn shows(&self, tool: ToolKind) -> bool {
-        self.0
+        self.tools
             .get(tool.key())
             .copied()
             .unwrap_or(tool.shown_by_default())
@@ -198,24 +426,83 @@ impl SidebarTools {
     /// Offer `tool`, or not. Its default is stored as no change.
     pub fn set(&mut self, tool: ToolKind, shown: bool) {
         if shown == tool.shown_by_default() {
-            self.0.remove(tool.key());
+            self.tools.remove(tool.key());
         } else {
-            self.0.insert(tool.key().to_owned(), shown);
+            self.tools.insert(tool.key().to_owned(), shown);
         }
     }
 
-    /// Whether every tool this version knows has its default.
-    pub fn is_default(&self) -> bool {
-        ToolKind::ALL
-            .iter()
-            .all(|tool| self.shows(*tool) == tool.shown_by_default())
+    /// The tools in the order the right sidebar beside a remote terminal
+    /// offers them, first to last: the one the user dragged them into in
+    /// 侧栏功能, or `ToolKind::ALL`'s while they have not. The three beside
+    /// a local terminal keep their own order. A key the order names twice or never costs
+    /// nothing, and a tool it misses comes after the ones it names, in
+    /// `ToolKind::ALL`'s place, so one added later still shows up.
+    pub fn order(&self) -> Vec<ToolKind> {
+        let mut order = Vec::with_capacity(self.order.len());
+        for tool in self.order.iter().filter_map(|key| ToolKind::from_key(key)) {
+            if !order.contains(&tool) {
+                order.push(tool);
+            }
+        }
+        for tool in ToolKind::ALL {
+            if !order.contains(&tool) {
+                order.push(tool);
+            }
+        }
+        order
     }
 
-    /// Every tool this version knows back to its default.
+    /// Move `tool` after `target` when it says so, before it otherwise, and
+    /// to the end of the row the tool is on when there is no target: where a
+    /// drag in 侧栏功能 landed. Dropping a tool on itself, or beside one
+    /// the page does not offer, changes nothing.
+    pub fn move_tool(&mut self, tool: ToolKind, target: Option<(ToolKind, bool)>) {
+        let shown = self.shows(tool);
+        let mut order = self.order();
+        let Some(from) = order.iter().position(|t| *t == tool) else {
+            return;
+        };
+        order.remove(from);
+        let at = match target {
+            Some((target, _)) if target == tool => return,
+            Some((target, after)) => {
+                let Some(ix) = order.iter().position(|t| *t == target) else {
+                    return;
+                };
+                if after { ix + 1 } else { ix }
+            }
+            None => order
+                .iter()
+                .rposition(|t| self.shows(*t) == shown)
+                .map_or(order.len(), |ix| ix + 1),
+        };
+        order.insert(at, tool);
+        if order == ToolKind::ALL {
+            self.order.clear();
+        } else {
+            self.order = order
+                .into_iter()
+                .map(|tool| tool.key().to_owned())
+                .collect();
+        }
+    }
+
+    /// Whether every tool this version knows has its default, in its own
+    /// order too.
+    pub fn is_default(&self) -> bool {
+        self.order.is_empty()
+            && ToolKind::ALL
+                .iter()
+                .all(|tool| self.shows(*tool) == tool.shown_by_default())
+    }
+
+    /// Every tool this version knows back to its default, in its own order.
     pub fn reset(&mut self) {
         for tool in ToolKind::ALL {
-            self.0.remove(tool.key());
+            self.tools.remove(tool.key());
         }
+        self.order.clear();
     }
 }
 
@@ -254,8 +541,10 @@ pub struct WindowSettings {
     /// Windows only: hide the window in the notification area instead of
     /// quitting when its close button is clicked. Off until enabled.
     pub close_to_tray: bool,
-    /// Ask before quitting, even when no editor has unsaved changes.
-    pub confirm_before_quit: bool,
+    /// 退出前确认: ask before quitting while any tab is open (issue #152).
+    /// Unsaved files are asked about either way.
+    #[serde(alias = "confirm_before_quit")]
+    pub confirm_quit: bool,
 }
 
 impl Default for WindowSettings {
@@ -264,7 +553,7 @@ impl Default for WindowSettings {
             remember_size: true,
             remember_position: true,
             close_to_tray: false,
-            confirm_before_quit: true,
+            confirm_quit: true,
         }
     }
 }
@@ -335,6 +624,87 @@ impl TerminalThemeSettings {
         match theme.mode() {
             ThemeMode::Light => self.light = key,
             ThemeMode::Dark => self.dark = key,
+        }
+    }
+}
+
+/// 外观 → 浅色背景图, 深色背景图: the picture behind the terminals' text
+/// while the app is light, and the one while it is dark.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalBackgroundSettings {
+    pub light: BackgroundImageSettings,
+    pub dark: BackgroundImageSettings,
+}
+
+impl TerminalBackgroundSettings {
+    pub fn for_mode(&self, mode: ThemeMode) -> &BackgroundImageSettings {
+        match mode {
+            ThemeMode::Light => &self.light,
+            ThemeMode::Dark => &self.dark,
+        }
+    }
+
+    pub fn for_mode_mut(&mut self, mode: ThemeMode) -> &mut BackgroundImageSettings {
+        match mode {
+            ThemeMode::Light => &mut self.light,
+            ThemeMode::Dark => &mut self.dark,
+        }
+    }
+
+    fn normalized(self) -> Self {
+        Self {
+            light: self.light.normalized(),
+            dark: self.dark.normalized(),
+        }
+    }
+}
+
+/// How much of the picture shows through the terminal's color by default.
+pub const DEFAULT_BACKGROUND_OPACITY: f32 = 0.3;
+
+/// One appearance's background picture.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackgroundImageSettings {
+    /// 启用: the terminals show the picture. Off until the user turns it on
+    /// or chooses one.
+    pub enabled: bool,
+    /// 图片: ShellRS's copy of the picture the user chose, kept in the data
+    /// directory's `backgrounds`. The file names it by its name there, so a
+    /// portable copy can move; `SettingsStore::settings` gives it in full.
+    pub image: Option<PathBuf>,
+    /// 透明度: how much of the picture shows through the terminal's
+    /// background color laid over it like a veil, from 0 (none) to 1 (all
+    /// of it, no veil).
+    pub opacity: f32,
+}
+
+impl Default for BackgroundImageSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            image: None,
+            opacity: DEFAULT_BACKGROUND_OPACITY,
+        }
+    }
+}
+
+impl BackgroundImageSettings {
+    /// The picture the terminals show, when they show one.
+    pub fn shown(&self) -> Option<&Path> {
+        self.image.as_deref().filter(|_| self.enabled)
+    }
+
+    fn normalized(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            image: self.image.filter(|image| !image.as_os_str().is_empty()),
+            opacity: if self.opacity.is_finite() {
+                self.opacity.clamp(0., 1.)
+            } else {
+                DEFAULT_BACKGROUND_OPACITY
+            },
         }
     }
 }
@@ -490,6 +860,24 @@ impl Choice for FileIconStyle {
     }
 }
 
+impl Choice for SftpPaneLayout {
+    const ALL: &'static [Self] = &[Self::LocalLeft, Self::RemoteLeft];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::LocalLeft => "local_left",
+            Self::RemoteLeft => "remote_left",
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::LocalLeft => t!("settings.sftp_pane_layout.local_left"),
+            Self::RemoteLeft => t!("settings.sftp_pane_layout.remote_left"),
+        }
+    }
+}
+
 impl Choice for TerminalCursorStyle {
     const ALL: &'static [Self] = &[Self::Block, Self::Underline, Self::Beam];
 
@@ -510,7 +898,7 @@ impl Choice for TerminalCursorStyle {
     }
 }
 
-impl Choice for RightClick {
+impl Choice for ClickAction {
     const ALL: &'static [Self] = &[Self::Nothing, Self::Paste, Self::Menu];
 
     fn key(self) -> &'static str {
@@ -523,9 +911,9 @@ impl Choice for RightClick {
 
     fn label(self) -> SharedString {
         match self {
-            Self::Nothing => t!("settings.right_click.nothing"),
-            Self::Paste => t!("settings.right_click.paste"),
-            Self::Menu => t!("settings.right_click.menu"),
+            Self::Nothing => t!("settings.click_action.nothing"),
+            Self::Paste => t!("settings.click_action.paste"),
+            Self::Menu => t!("settings.click_action.menu"),
         }
     }
 }
@@ -608,6 +996,11 @@ impl AppSettings {
             DEFAULT_INTERFACE_FONT_SIZE
         };
         self.sidebar_widths = self.sidebar_widths.normalized();
+        self.terminal_background = self.terminal_background.normalized();
+        // The examples of old as they came are today's presets.
+        if are_former_examples(&self.terminal_highlight.rules) {
+            self.terminal_highlight.rules = default_rules();
+        }
         self.transfers.parallel = self.transfers.parallel.clamp(
             *PARALLEL_TRANSFERS_RANGE.start(),
             *PARALLEL_TRANSFERS_RANGE.end(),
@@ -617,6 +1010,9 @@ impl AppSettings {
             .shell
             .map(|shell| shell.trim().to_string())
             .filter(|shell| !shell.is_empty());
+        self.external_editor = self.external_editor.normalized();
+        self.local_folders = self.local_folders.normalized();
+        self.queue_heights = self.queue_heights.normalized();
         self
     }
 }
@@ -676,6 +1072,26 @@ pub trait Choice: Copy + PartialEq + 'static {
     }
 }
 
+impl Choice for ProxyMode {
+    const ALL: &'static [Self] = &[Self::System, Self::Off, Self::Manual];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Off => "off",
+            Self::Manual => "manual",
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::System => t!("settings.network.proxy.system"),
+            Self::Off => t!("settings.network.proxy.off"),
+            Self::Manual => t!("settings.network.proxy.manual"),
+        }
+    }
+}
+
 /// 界面语言, for ShellRS's text and gpui-kit's own. It changes the window
 /// at once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,16 +1105,24 @@ pub enum InterfaceLanguage {
     SimplifiedChinese,
     #[serde(rename = "en")]
     English,
+    #[serde(rename = "ja")]
+    Japanese,
 }
 
 impl Choice for InterfaceLanguage {
-    const ALL: &'static [Self] = &[Self::System, Self::SimplifiedChinese, Self::English];
+    const ALL: &'static [Self] = &[
+        Self::System,
+        Self::SimplifiedChinese,
+        Self::English,
+        Self::Japanese,
+    ];
 
     fn key(self) -> &'static str {
         match self {
             Self::System => "system",
             Self::SimplifiedChinese => "zh-CN",
             Self::English => "en",
+            Self::Japanese => "ja",
         }
     }
 
@@ -709,24 +1133,29 @@ impl Choice for InterfaceLanguage {
             // who cannot read the rest of the menu.
             Self::SimplifiedChinese => "简体中文".into(), // i18n: keep
             Self::English => "English".into(),
+            Self::Japanese => "日本語".into(), // i18n: keep
         }
     }
 }
 
 impl InterfaceLanguage {
     /// The locale the interface runs in. `system` is the operating system's
-    /// preferred language tag, such as `zh-Hans-CN` or `en-US`; any Chinese
-    /// gets Simplified Chinese, the only Chinese there is, and anything else
-    /// English. When the system does not say, the interface stays Chinese.
+    /// preferred language tag, such as `zh-Hans-CN`, `ja-JP` or `en-US`; any
+    /// Chinese gets Simplified Chinese, the only Chinese there is, Japanese
+    /// Japanese, and anything else English. When the system does not say,
+    /// the interface stays Chinese.
     pub fn locale(self, system: Option<&str>) -> &'static str {
         match self {
             Self::SimplifiedChinese => "zh-CN",
             Self::English => "en",
+            Self::Japanese => "ja",
             Self::System => match system {
                 Some(tag) => {
                     let language = tag.split(['-', '_']).next().unwrap_or_default();
                     if language.eq_ignore_ascii_case("zh") {
                         "zh-CN"
+                    } else if language.eq_ignore_ascii_case("ja") {
+                        "ja"
                     } else {
                         "en"
                     }
@@ -790,6 +1219,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn background_pictures_are_off_until_chosen_and_a_stray_value_is_put_right() {
+        // A file from before has none.
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let background = settings.terminal_background.for_mode(mode);
+            assert_eq!(*background, BackgroundImageSettings::default());
+            assert!(!background.enabled && background.image.is_none());
+            assert_eq!(background.opacity, DEFAULT_BACKGROUND_OPACITY);
+            assert_eq!(background.shown(), None);
+        }
+
+        let settings: AppSettings = serde_json::from_str(
+            r#"{"terminal_background":{
+                "light":{"enabled":true,"image":"","opacity":7},
+                "dark":{"enabled":true,"image":"night.png","opacity":-1}}}"#,
+        )
+        .unwrap();
+        let settings = settings.normalized();
+        let light = &settings.terminal_background.light;
+        assert_eq!((light.image.as_deref(), light.opacity), (None, 1.));
+        // On, but with nothing to show.
+        assert_eq!(light.shown(), None);
+        let dark = &settings.terminal_background.dark;
+        assert_eq!(dark.shown(), Some(Path::new("night.png")));
+        assert_eq!(dark.opacity, 0.);
+
+        let mut background = BackgroundImageSettings {
+            opacity: f32::NAN,
+            ..BackgroundImageSettings::default()
+        };
+        background = background.normalized();
+        assert_eq!(background.opacity, DEFAULT_BACKGROUND_OPACITY);
+        background.image = Some("night.png".into());
+        assert_eq!(background.shown(), None, "off, it shows nothing");
+    }
+
+    #[test]
     fn app_lock_cli_access_requires_the_global_switch_and_explicit_permission() {
         for enabled in [false, true] {
             for allowed in [false, true] {
@@ -814,9 +1280,11 @@ mod tests {
         }
         check::<InterfaceLanguage>();
         check::<Appearance>();
-        check::<RightClick>();
+        check::<ClickAction>();
         check::<TerminalCursorStyle>();
         check::<FileIconStyle>();
+        check::<SftpPaneLayout>();
+        check::<ProxyMode>();
         assert_eq!(Appearance::from_key("sepia"), None);
     }
 
@@ -835,6 +1303,10 @@ mod tests {
         assert_eq!(settings.file_size_format, FileSizeFormat::Short);
         // The SFTP lists show color icons, as in WinSCP, unless asked not to.
         assert_eq!(AppSettings::default().file_icon_style, FileIconStyle::Color);
+        assert_eq!(
+            AppSettings::default().sftp_pane_layout,
+            SftpPaneLayout::LocalLeft
+        );
         // Hidden files are left out unless the file says otherwise, for
         // each side on its own.
         assert_eq!(
@@ -904,6 +1376,63 @@ mod tests {
         );
     }
 
+    /// 侧栏功能: dragging the icons lines them up, and dragging them back
+    /// to the usual order leaves nothing behind in the file.
+    #[test]
+    fn dragging_the_sidebar_tools_lays_them_out() {
+        let mut tools = SidebarTools::default();
+        assert_eq!(tools.order(), ToolKind::ALL.to_vec());
+
+        // 文件 first, before 命令片段.
+        tools.move_tool(ToolKind::Files, Some((ToolKind::Snippets, false)));
+        assert!(!tools.is_default());
+        assert_eq!(tools.order()[0], ToolKind::Files);
+        assert_eq!(tools.order()[1], ToolKind::Snippets);
+
+        // The order is in the file, first to last.
+        let json = serde_json::to_value(&tools).unwrap();
+        assert_eq!(json["order"][0], "files");
+        assert_eq!(json["order"][1], "snippets");
+        assert_eq!(json["order"][2], "history");
+
+        // Back to the usual order is no change at all.
+        tools.move_tool(ToolKind::Files, Some((ToolKind::History, true)));
+        assert!(tools.is_default());
+        assert_eq!(tools, SidebarTools::default());
+
+        // A drop on the row itself takes the tool to the end of its row.
+        let mut tools = SidebarTools::default();
+        tools.move_tool(ToolKind::Files, None);
+        assert_eq!(tools.order()[0], ToolKind::Snippets);
+        assert_eq!(tools.order()[1], ToolKind::History);
+        assert_eq!(tools.order()[2], ToolKind::Assistant);
+        assert_eq!(
+            tools.order().last(),
+            Some(&ToolKind::Files),
+            "the end of the row it is shown on"
+        );
+
+        // A key the order names twice or not at all costs nothing, one it
+        // names keeps its place, and a tool a newer version offers joins
+        // at its usual place.
+        let settings: AppSettings = serde_json::from_str(
+            r#"{"sidebar_tools":{"order":["files","files","snippets","k8s","gpu"]}}"#,
+        )
+        .unwrap();
+        let mut tools = settings.sidebar_tools;
+        assert_eq!(tools.order()[0], ToolKind::Files);
+        assert_eq!(tools.order()[1], ToolKind::Snippets);
+        assert_eq!(tools.order()[2], ToolKind::Gpu);
+        assert_eq!(
+            tools.order().last(),
+            Some(&ToolKind::Projects),
+            "in ToolKind::ALL's place"
+        );
+
+        tools.reset();
+        assert_eq!(tools, SidebarTools::default());
+    }
+
     /// The sidebar beside local terminals: hidden until opened, by key in
     /// the file, and hidden again for a value it does not know.
     #[test]
@@ -956,11 +1485,38 @@ mod tests {
             (f32::NAN, default),
         ] {
             let settings = AppSettings {
-                interface: InterfaceSettings { font_size: written },
+                interface: InterfaceSettings {
+                    font_size: written,
+                    ..InterfaceSettings::default()
+                },
                 ..AppSettings::default()
             };
             assert_eq!(settings.normalized().interface.font_size, kept, "{written}");
         }
+    }
+
+    /// 紧凑模式: off on a fresh install and on settings written by a
+    /// version that did not have it; on only when asked for.
+    #[test]
+    fn compact_mode_is_off_until_turned_on() {
+        assert!(!AppSettings::default().interface.compact_mode);
+        let settings: AppSettings = serde_json::from_str(r#"{"interface":{}}"#).unwrap();
+        assert!(!settings.interface.compact_mode);
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"interface":{"compact_mode":true}}"#).unwrap();
+        assert!(settings.interface.compact_mode);
+    }
+
+    /// 使用系统标题栏: ShellRS draws its own frame on a fresh install and
+    /// with settings written before the choice was there.
+    #[test]
+    fn shellrs_draws_its_frame_until_asked_for_the_systems() {
+        assert!(!AppSettings::default().interface.system_title_bar);
+        let settings: AppSettings = serde_json::from_str(r#"{"interface":{}}"#).unwrap();
+        assert!(!settings.interface.system_title_bar);
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"interface":{"system_title_bar":true}}"#).unwrap();
+        assert!(settings.interface.system_title_bar);
     }
 
     /// 最大同时传输数量: three unless the file says otherwise, and never
@@ -1044,15 +1600,34 @@ mod tests {
         assert!(settings.terminal_highlight.rules.is_empty());
         let json = serde_json::to_value(AppSettings::default()).unwrap();
         assert_eq!(
-            json["terminal_highlight"]["rules"][0],
+            json["terminal_highlight"]["rules"][1],
             serde_json::json!({
                 "enabled": true,
-                "pattern": "ERROR",
-                "note": "错误",
-                "color": "#e5484d",
+                "pattern": r"\b(?:SUCCESS|SUCCEEDED|OK|PASSED|DONE|READY|HEALTHY|UP|ESTABLISHED|NORMAL|ONLINE|PERMIT|ACTIVE|RUNNING|UNSPEC)\b",
+                "note": "成功、正常、连通",
+                "color": "#22913e",
                 "notify": false
             })
         );
+    }
+
+    #[test]
+    fn the_examples_of_old_become_the_presets_and_the_users_rules_stay() {
+        let examples = r##"{"terminal_highlight":{"enabled":true,"rules":[
+            {"enabled":true,"pattern":"ERROR","note":"Error","color":"#e5484d","notify":false},
+            {"enabled":true,"pattern":"WARN","note":"Warning","color":"#f5b51c","notify":false},
+            {"enabled":true,"pattern":"\\b\\d{1,3}(\\.\\d{1,3}){3}\\b","note":"IPv4 address",
+             "color":"#2d8ce6","notify":false}]}}"##;
+        let settings: AppSettings = serde_json::from_str(examples).unwrap();
+        let settings = settings.normalized();
+        assert!(settings.terminal_highlight.enabled);
+        assert_eq!(settings.terminal_highlight.rules, default_rules());
+
+        let edited = examples.replace(r#""WARN""#, r#""WARNING""#);
+        let settings: AppSettings = serde_json::from_str(&edited).unwrap();
+        let rules = settings.normalized().terminal_highlight.rules;
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[1].pattern, "WARNING");
     }
 
     #[test]
@@ -1149,6 +1724,7 @@ mod tests {
         for json in ["{}", r#"{"window":{"remember_position":false}}"#] {
             let settings: AppSettings = serde_json::from_str(json).unwrap();
             assert!(!settings.window.close_to_tray);
+            assert!(settings.window.confirm_quit, "asks unless turned off");
         }
         let settings: AppSettings =
             serde_json::from_str(r#"{"window":{"close_to_tray":true}}"#).unwrap();
@@ -1160,11 +1736,11 @@ mod tests {
     fn quitting_asks_unless_the_file_says_otherwise() {
         for json in ["{}", r#"{"window":{"remember_position":false}}"#] {
             let settings: AppSettings = serde_json::from_str(json).unwrap();
-            assert!(settings.window.confirm_before_quit);
+            assert!(settings.window.confirm_quit);
         }
         let settings: AppSettings =
             serde_json::from_str(r#"{"window":{"confirm_before_quit":false}}"#).unwrap();
-        assert!(!settings.window.confirm_before_quit);
+        assert!(!settings.window.confirm_quit);
         assert!(settings.window.remember_size && settings.window.remember_position);
     }
 
@@ -1172,16 +1748,31 @@ mod tests {
     fn terminals_show_the_menu_and_copy_only_on_command_unless_the_file_says_otherwise() {
         let settings: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(!settings.terminal_interaction.copy_on_select);
-        assert_eq!(settings.terminal_interaction.right_click, RightClick::Menu);
+        assert_eq!(settings.terminal_interaction.right_click, ClickAction::Menu);
+        assert_eq!(
+            settings.terminal_interaction.middle_click,
+            ClickAction::Nothing
+        );
         let settings: AppSettings =
             serde_json::from_str(r#"{"terminal_interaction":{"right_click":"paste"}}"#).unwrap();
         assert!(!settings.terminal_interaction.copy_on_select);
-        assert_eq!(settings.terminal_interaction.right_click, RightClick::Paste);
+        assert_eq!(
+            settings.terminal_interaction.right_click,
+            ClickAction::Paste
+        );
+        assert_eq!(
+            settings.terminal_interaction.middle_click,
+            ClickAction::Nothing
+        );
         assert_eq!(
             settings.terminal_interaction.cursor_style,
             TerminalCursorStyle::Block
         );
         assert!(settings.terminal_interaction.cursor_blinking);
+        assert!(
+            settings.terminal_interaction.confirm_close,
+            "asks unless turned off"
+        );
         let settings: AppSettings = serde_json::from_str(
             r#"{"terminal_interaction":{"cursor_style":"underline","cursor_blinking":false}}"#,
         )
@@ -1272,19 +1863,30 @@ mod tests {
     }
 
     #[test]
-    fn following_the_system_language_picks_chinese_or_english() {
+    fn following_the_system_language_picks_chinese_japanese_or_english() {
         let system = InterfaceLanguage::System;
         assert_eq!(system.locale(Some("zh-Hans-CN")), "zh-CN");
         assert_eq!(system.locale(Some("zh_TW")), "zh-CN");
         assert_eq!(system.locale(Some("ZH")), "zh-CN");
         assert_eq!(system.locale(Some("en-US")), "en");
-        assert_eq!(system.locale(Some("ja-JP")), "en");
+        assert_eq!(system.locale(Some("ja-JP")), "ja");
+        assert_eq!(system.locale(Some("ja")), "ja");
+        assert_eq!(system.locale(Some("ko-KR")), "en");
         assert_eq!(system.locale(None), "zh-CN");
         assert_eq!(InterfaceLanguage::English.locale(Some("zh-CN")), "en");
+        assert_eq!(InterfaceLanguage::Japanese.locale(Some("en-US")), "ja");
         assert_eq!(
             InterfaceLanguage::SimplifiedChinese.locale(Some("en-US")),
             "zh-CN"
         );
+    }
+
+    #[test]
+    fn japanese_is_kept_in_the_settings_file_as_ja() {
+        let json = serde_json::to_string(&InterfaceLanguage::Japanese).expect("json");
+        assert_eq!(json, "\"ja\"");
+        let read: InterfaceLanguage = serde_json::from_str(&json).expect("read");
+        assert_eq!(read, InterfaceLanguage::Japanese);
     }
 
     #[test]

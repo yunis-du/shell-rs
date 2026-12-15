@@ -11,7 +11,7 @@ use gpui_kit::*;
 use crate::app::{CatalogIcon, OpenSettings, ToggleHostPanel};
 use crate::credential::CredentialPanel;
 use crate::forward::ForwardPanel;
-use crate::host::{HostPanel, import_menu_items};
+use crate::host::{HostPanel, import_export_menu_items};
 use crate::i18n::t;
 
 /// Which list the left dock is showing.
@@ -24,8 +24,8 @@ pub enum SidebarMode {
 }
 
 /// The left dock's one panel: the host tree, the port-forwarding list or
-/// the credential list, whichever the title bar's switch picked, over the
-/// 设置 button they share.
+/// the credential list, whichever the title bar's switch picked. 设置 is
+/// in the title bar, so the list has the dock to itself (issue #170).
 ///
 /// One panel showing either list rather than two panels swapped in the dock:
 /// swapping would take the displaced list out of the dock (and the focus
@@ -68,21 +68,6 @@ impl Sidebar {
         let handle = self.focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
-    }
-
-    /// Put the keyboard in the search field of the list being shown.
-    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.mode {
-            SidebarMode::Hosts => self
-                .hosts
-                .update(cx, |panel, cx| panel.focus_search(window, cx)),
-            SidebarMode::Forwards => self
-                .forwards
-                .update(cx, |panel, cx| panel.focus_search(window, cx)),
-            SidebarMode::Credentials => self
-                .credentials
-                .update(cx, |panel, cx| panel.focus_search(window, cx)),
-        }
     }
 }
 
@@ -138,8 +123,8 @@ impl Panel for Sidebar {
         }
     }
 
-    /// The dock's 「…」 menu: the host list's import commands, which are
-    /// used too rarely for a toolbar button of their own.
+    /// The dock's 「…」 menu: the host list's import and export commands,
+    /// which are used too rarely for a toolbar button of their own.
     fn dropdown_menu(
         &mut self,
         menu: PopupMenu,
@@ -147,7 +132,7 @@ impl Panel for Sidebar {
         _: &mut Context<Self>,
     ) -> PopupMenu {
         match self.mode {
-            SidebarMode::Hosts => import_menu_items(menu),
+            SidebarMode::Hosts => import_export_menu_items(menu),
             SidebarMode::Forwards | SidebarMode::Credentials => menu,
         }
     }
@@ -185,13 +170,13 @@ impl Render for Sidebar {
                     .border_t_1()
                     .border_color(cx.theme().sidebar_border)
                     .child(
-                        Button::new("open-settings")
+                        Button::new("sidebar-settings")
                             .ghost()
                             .small()
                             .icon(Icon::new(CatalogIcon::Settings))
-                            .label(t!("workspace.sidebar.settings"))
+                            .label(t!("workspace.title_bar.settings"))
                             .tooltip_with_action(
-                                t!("workspace.sidebar.open_settings"),
+                                t!("workspace.title_bar.open_settings"),
                                 &OpenSettings,
                                 None,
                             )

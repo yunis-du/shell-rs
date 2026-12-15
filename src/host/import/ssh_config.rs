@@ -8,12 +8,18 @@
 //! - `Match` blocks are not evaluated: they apply to no host, except
 //!   `Match all`, which is how a file says "for every host from here on".
 //! - `Include` reads other files in place, as OpenSSH does.
+//! - A [`GROUP_COMMENT`] in a `Host` block, as 导出为 SSH 配置 writes, puts
+//!   that block's hosts in that group.
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{DEFAULT_PORT, ImportCandidate, has_wildcard, parse_port, read_capped, wildcard_match};
+use super::super::export::GROUP_COMMENT;
+use super::{
+    DEFAULT_PORT, ImportCandidate, group_path, has_wildcard, parse_port, read_capped,
+    wildcard_match,
+};
 
 /// How deep includes may nest, as in OpenSSH: deeper ones are skipped,
 /// which also ends a file that includes itself.
@@ -34,6 +40,8 @@ enum Item {
         all: bool,
     },
     Setting(Setting, String),
+    /// A [`GROUP_COMMENT`]: the group of the `Host` line's names.
+    Group(String),
     /// The lines of the files an `Include` names, in order.
     Include(Vec<Item>),
 }
@@ -44,6 +52,7 @@ enum Setting {
     Port,
     User,
     IdentityFile,
+    ProxyCommand,
 }
 
 impl Setting {
@@ -53,6 +62,7 @@ impl Setting {
             "port" => Some(Setting::Port),
             "user" => Some(Setting::User),
             "identityfile" => Some(Setting::IdentityFile),
+            "proxycommand" => Some(Setting::ProxyCommand),
             _ => None,
         }
     }
@@ -65,6 +75,9 @@ struct Resolved {
     port: Option<u16>,
     user: Option<String>,
     identity: Option<String>,
+    /// A `ProxyCommand`, with its `%h`/`%p`/`%r` tokens still to be
+    /// expanded for the host when it connects.
+    proxy_command: Option<String>,
 }
 
 impl SshConfig {
@@ -98,7 +111,7 @@ impl SshConfig {
         let mut seen_names = HashSet::new();
         let mut seen_places = HashSet::new();
         let mut hosts = Vec::new();
-        for name in names {
+        for (name, group) in names {
             if !seen_names.insert(name.to_lowercase()) {
                 continue;
             }
@@ -119,10 +132,13 @@ impl SshConfig {
                 .and_then(|identity| identity_path(&identity, home, local_user, &address, &user));
             hosts.push(ImportCandidate {
                 name,
+                group,
+                protocol: crate::host::ProtocolKind::Ssh,
                 address,
                 port,
                 user,
                 identity,
+                proxy_command: resolved.proxy_command.clone(),
             });
         }
         hosts
@@ -155,7 +171,11 @@ fn parse_items(text: &str, includes: Option<&Includes>) -> Vec<Item> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut items = Vec::new();
     for line in text.lines() {
-        let Some((keyword, args)) = split_line(line) else {
+        if let Some(group) = line.trim().strip_prefix(GROUP_COMMENT) {
+            items.push(Item::Group(group_path(group)));
+            continue;
+        }
+        let Some((keyword, rest, args)) = split_line(line) else {
             continue;
         };
         match keyword.to_ascii_lowercase().as_str() {
@@ -169,8 +189,20 @@ fn parse_items(text: &str, includes: Option<&Includes>) -> Vec<Item> {
                 }
             }
             _ => {
-                if let (Some(setting), Some(value)) = (Setting::parse(&keyword), args.first()) {
-                    items.push(Item::Setting(setting, value.clone()));
+                if let Some(setting) = Setting::parse(&keyword) {
+                    // A ProxyCommand is the rest of the line as written,
+                    // quotes and all, as OpenSSH reads it; every other
+                    // setting takes its first argument.
+                    let value = if setting == Setting::ProxyCommand {
+                        rest.trim_end().to_string()
+                    } else if let Some(value) = args.first() {
+                        value.clone()
+                    } else {
+                        continue;
+                    };
+                    if !value.is_empty() {
+                        items.push(Item::Setting(setting, value));
+                    }
                 }
             }
         }
@@ -196,7 +228,8 @@ fn include_items(patterns: &[String], includes: &Includes) -> Vec<Item> {
             None => includes.ssh_dir.join(pattern),
         };
         for path in expand_glob(&pattern) {
-            if let Ok(text) = read_capped(&path) {
+            if let Ok(bytes) = read_capped(&path) {
+                let text = String::from_utf8_lossy(&bytes);
                 items.extend(parse_items(&text, Some(&nested)));
             }
         }
@@ -243,7 +276,8 @@ fn expand_glob(pattern: &Path) -> Vec<PathBuf> {
 /// A line's keyword and arguments, or `None` for a blank line or a
 /// comment. The keyword may be followed by `=`; arguments may be quoted;
 /// an argument starting with `#` ends the line.
-fn split_line(line: &str) -> Option<(String, Vec<String>)> {
+/// A line's keyword, the rest of it as written, and that rest in words.
+fn split_line(line: &str) -> Option<(String, &str, Vec<String>)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -253,8 +287,8 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
         .unwrap_or(line.len());
     let keyword = line[..end].to_string();
     let rest = line[end..].trim_start();
-    let rest = rest.strip_prefix('=').unwrap_or(rest);
-    Some((keyword, split_args(rest)))
+    let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    Some((keyword, rest, split_args(rest)))
 }
 
 fn split_args(text: &str) -> Vec<String> {
@@ -293,18 +327,34 @@ fn split_args(text: &str) -> Vec<String> {
     args
 }
 
-/// Every name a `Host` line gives that is a host rather than a pattern.
-fn collect_names(items: &[Item], names: &mut Vec<String>) {
+/// Every name a `Host` line gives that is a host rather than a pattern,
+/// with the group a [`GROUP_COMMENT`] in its block names (empty for none).
+fn collect_names(items: &[Item], names: &mut Vec<(String, String)>) {
+    // The names of the `Host` line the block is under.
+    let mut block = names.len()..names.len();
     for item in items {
         match item {
-            Item::Host(patterns) => names.extend(
-                patterns
-                    .iter()
-                    .filter(|pattern| !pattern.starts_with('!') && !has_wildcard(pattern))
-                    .cloned(),
-            ),
-            Item::Include(items) => collect_names(items, names),
-            Item::Match { .. } | Item::Setting(..) => {}
+            Item::Host(patterns) => {
+                let start = names.len();
+                names.extend(
+                    patterns
+                        .iter()
+                        .filter(|pattern| !pattern.starts_with('!') && !has_wildcard(pattern))
+                        .map(|name| (name.clone(), String::new())),
+                );
+                block = start..names.len();
+            }
+            Item::Group(group) => {
+                for (_, named) in &mut names[block.clone()] {
+                    named.clone_from(group);
+                }
+            }
+            Item::Include(items) => {
+                collect_names(items, names);
+                block = names.len()..names.len();
+            }
+            Item::Match { .. } => block = names.len()..names.len(),
+            Item::Setting(..) => {}
         }
     }
 }
@@ -324,7 +374,7 @@ fn resolve_items(
             Item::Host(patterns) => *active = !never && host_matches(patterns, name),
             Item::Match { all } => *active = !never && *all,
             Item::Setting(setting, value) if *active => resolved.take(*setting, value),
-            Item::Setting(..) => {}
+            Item::Setting(..) | Item::Group(_) => {}
             Item::Include(items) => {
                 let outer = *active;
                 resolve_items(items, name, active, never || !outer, resolved);
@@ -368,6 +418,12 @@ impl Resolved {
             }
             Setting::IdentityFile => {
                 self.identity.get_or_insert_with(|| value.to_string());
+            }
+            Setting::ProxyCommand => {
+                // `none` means no command; the first real one wins.
+                if !value.eq_ignore_ascii_case("none") {
+                    self.proxy_command.get_or_insert_with(|| value.to_string());
+                }
             }
         }
     }
@@ -459,6 +515,92 @@ mod tests {
 
     fn hosts(text: &str) -> Vec<ImportCandidate> {
         SshConfig::parse(text).hosts(Path::new(HOME), "me")
+    }
+
+    /// What 导出为 SSH 配置 writes reads back as it was: names, groups,
+    /// places, users and proxy commands.
+    #[test]
+    fn an_exported_config_reads_back_with_its_groups() {
+        use crate::host::export::{ExportWords, hosts_to_export, ssh_config};
+        use crate::host::{
+            AuthKind, GroupDraft, HostDraft, HostStore, ProxyCommandSettings, ProxyKind, Route,
+        };
+
+        let mut store = HostStore::empty();
+        let production = store.insert_group_unnotified(GroupDraft::new("生产", None));
+        let east = store.insert_group_unnotified(GroupDraft::new("华东", Some(production)));
+        let mut web = HostDraft::new(
+            "web 01",
+            "10.0.1.1",
+            2222,
+            "deploy",
+            AuthKind::NoPassword,
+            None,
+        );
+        web.group = Some(east);
+        store.insert_unnotified(web);
+        let mut db = HostDraft::new("db", "10.0.1.2", 22, "root", AuthKind::NoPassword, None);
+        db.route = Route::ProxyCommand(ProxyCommandSettings::new("nc -x proxy:1080 %h %p"));
+        store.insert_unnotified(db);
+        let header = vec!["Exported.".to_string()];
+        let proxy = |_: ProxyKind, _: &str, _: u16| String::new();
+        let exported = ssh_config(
+            &store,
+            &hosts_to_export(&store, None),
+            &ExportWords {
+                header: &header,
+                proxy: &proxy,
+            },
+        );
+        let read: Vec<_> = hosts(&exported.text)
+            .into_iter()
+            .map(|host| {
+                (
+                    host.name,
+                    host.group,
+                    host.address,
+                    host.port,
+                    host.user,
+                    host.proxy_command,
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    "web-01".into(),
+                    "生产/华东".into(),
+                    "10.0.1.1".into(),
+                    2222,
+                    "deploy".into(),
+                    None
+                ),
+                (
+                    "db".into(),
+                    "".into(),
+                    "10.0.1.2".into(),
+                    22,
+                    "root".into(),
+                    Some("nc -x proxy:1080 %h %p".into())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_group_comment_belongs_to_its_block_alone() {
+        let read = hosts(
+            "Host a b\n  # ShellRS group: 生产 / 华东\nHost c\n  HostName 10.0.0.3\n# ShellRS group: 开发\nHost *\n  User ops\n",
+        );
+        let groups: Vec<_> = read
+            .iter()
+            .map(|host| (host.name.as_str(), host.group.as_str()))
+            .collect();
+        assert_eq!(
+            groups,
+            [("a", "生产/华东"), ("b", "生产/华东"), ("c", "开发")]
+        );
     }
 
     fn summary(text: &str) -> Vec<String> {
@@ -572,6 +714,29 @@ Host web-root
         assert_eq!(
             summary(text),
             ["app me@10.0.0.5:22", "bastion me@bastion:22"]
+        );
+    }
+
+    #[test]
+    fn a_proxy_command_is_imported_with_its_tokens_intact() {
+        let text =
+            "Host app\n  HostName 10.0.0.5\n  ProxyCommand cloudflared access ssh --hostname %h\n";
+        let parsed = hosts(text);
+        assert_eq!(
+            parsed[0].proxy_command,
+            Some("cloudflared access ssh --hostname %h".to_string())
+        );
+        // `none` means no command, not a command that is the word `none`.
+        let none = hosts("Host plain\n  ProxyCommand none\n");
+        assert_eq!(none[0].proxy_command, None);
+        // The rest of the line as written: AWS's own example quotes.
+        let ssm = hosts(
+            "Host i-*\n  ProxyCommand=sh -c \"aws ssm start-session --target %h \
+             --parameters 'portNumber=%p'\"  \nHost i-0abc\n",
+        );
+        assert_eq!(
+            ssm[0].proxy_command.as_deref(),
+            Some("sh -c \"aws ssm start-session --target %h --parameters 'portNumber=%p'\"")
         );
     }
 

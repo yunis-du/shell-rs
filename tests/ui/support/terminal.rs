@@ -14,8 +14,14 @@ pub enum FakeBehavior {
     ReportsLatency(Latency),
     /// Prints this after its prompt line, as a program would.
     Prints(&'static str),
+    /// The same, bytes that need not be UTF-8: a server in another
+    /// encoding.
+    PrintsBytes(&'static [u8]),
     /// A local shell in this folder, as this computer tells.
     InFolder(&'static str),
+    /// Tells its log it connected to 10.0.1.11:22, whose server sent this
+    /// banner, and logged in, before the shell is up.
+    Banner(&'static str),
     /// Answers what `exec --terminal` types the way a shell whose program
     /// is `exe` would: the probe, then the command line, which prints
     /// `ran` and ends with 0 when `ends`, and runs on otherwise.
@@ -26,6 +32,9 @@ pub enum FakeBehavior {
     /// Runs `rz` when a line of it is typed: says the header `rz` starts
     /// ZMODEM with, and nothing after.
     Rz,
+    /// Ends as a shell does when a line of `exit` is typed, or when the
+    /// server logs it out (`TMOUT`): exited with 0, its run over.
+    Exits,
 }
 
 /// What lrzsz's `rz` prints first: its greeting, then ZRINIT.
@@ -44,6 +53,11 @@ pub struct FakeTerminalFactory {
     pub exec_outputs: Arc<Mutex<std::collections::VecDeque<String>>>,
     /// The commands run beside the shell, in order.
     pub exec_commands: Arc<Mutex<Vec<String>>>,
+    /// How the commands the AI assistant starts beside the shell end, one
+    /// after another; with none left the requests are dropped.
+    pub background_outcomes: Arc<Mutex<std::collections::VecDeque<Result<ExecOutcome, String>>>>,
+    /// The commands the AI assistant started beside the shell, in order.
+    pub background_commands: Arc<Mutex<Vec<String>>>,
     /// The SFTP channels opened beside the shell, by the run (1 for the
     /// first connection, 2 after one reconnect…) that opened each.
     pub sftp_opens: Arc<Mutex<Vec<usize>>>,
@@ -128,6 +142,21 @@ impl FakeTerminalFactory {
         }
     }
 
+    pub fn printing_bytes(bytes: &'static [u8]) -> Self {
+        Self {
+            behavior: FakeBehavior::PrintsBytes(bytes),
+            ..Self::default()
+        }
+    }
+
+    /// Everything written to the transport, as it went.
+    pub fn written_bytes(&self) -> Vec<u8> {
+        self.writes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .concat()
+    }
+
     pub fn reports_latency(latency: Latency) -> Self {
         Self {
             behavior: FakeBehavior::ReportsLatency(latency),
@@ -163,6 +192,8 @@ impl TerminalTransportFactory for FakeTerminalFactory {
             resizes: self.resizes.clone(),
             exec_outputs: self.exec_outputs.clone(),
             exec_commands: self.exec_commands.clone(),
+            background_outcomes: self.background_outcomes.clone(),
+            background_commands: self.background_commands.clone(),
             sftp_opens: self.sftp_opens.clone(),
             breaks: self.breaks.clone(),
             data: self.data.clone(),
@@ -178,6 +209,8 @@ pub struct FakeTerminalTransport {
     pub resizes: Arc<Mutex<Vec<TerminalSize>>>,
     pub exec_outputs: Arc<Mutex<std::collections::VecDeque<String>>>,
     pub exec_commands: Arc<Mutex<Vec<String>>>,
+    pub background_outcomes: Arc<Mutex<std::collections::VecDeque<Result<ExecOutcome, String>>>>,
+    pub background_commands: Arc<Mutex<Vec<String>>>,
     pub sftp_opens: Arc<Mutex<Vec<usize>>>,
     pub breaks: Arc<AtomicUsize>,
     pub data: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -192,6 +225,23 @@ impl TerminalTransport for FakeTerminalTransport {
     ) -> anyhow::Result<()> {
         if matches!(self.behavior, FakeBehavior::FailFirst) && self.run == 1 {
             anyhow::bail!("测试启动失败");
+        }
+        if let FakeBehavior::Banner(banner) = self.behavior {
+            use shellrs::connection::{LogEntry, LogEvent};
+            for event in [
+                LogEvent::Connecting {
+                    host: "10.0.1.11".into(),
+                    port: 22,
+                },
+                LogEvent::Banner(banner.into()),
+                LogEvent::LoggedIn,
+            ] {
+                events.send_blocking(TerminalTransportEvent::Log(LogEntry {
+                    at: std::time::SystemTime::now(),
+                    jump_host: None,
+                    event,
+                }))?;
+            }
         }
         events.send_blocking(TerminalTransportEvent::Started)?;
         if let FakeBehavior::ReportsOs(os) = self.behavior {
@@ -212,6 +262,9 @@ impl TerminalTransport for FakeTerminalTransport {
         ))?;
         if let FakeBehavior::Prints(text) = self.behavior {
             events.send_blocking(TerminalTransportEvent::Output(text.as_bytes().to_vec()))?;
+        }
+        if let FakeBehavior::PrintsBytes(bytes) = self.behavior {
+            events.send_blocking(TerminalTransportEvent::Output(bytes.to_vec()))?;
         }
         if matches!(self.behavior, FakeBehavior::ExitFirst) && self.run == 1 {
             events.send_blocking(TerminalTransportEvent::Exited {
@@ -234,18 +287,28 @@ impl TerminalTransport for FakeTerminalTransport {
                         .unwrap_or_else(|error| error.into_inner())
                         .push(bytes.clone());
                     let mut answer = shell_answer(self.behavior, &bytes);
-                    if matches!(self.behavior, FakeBehavior::Rz) {
+                    let mut exits = false;
+                    if matches!(self.behavior, FakeBehavior::Rz | FakeBehavior::Exits) {
                         line.extend_from_slice(&bytes);
                         if line.ends_with(b"\r") {
-                            if line == b"rz\r" {
+                            if line == b"rz\r" && matches!(self.behavior, FakeBehavior::Rz) {
                                 answer = Some(RZ_STARTS.to_vec());
                             }
+                            exits = line.ends_with(b"exit\r")
+                                && matches!(self.behavior, FakeBehavior::Exits);
                             line.clear();
                         }
                     }
                     events.send_blocking(TerminalTransportEvent::Output(bytes))?;
                     if let Some(answer) = answer {
                         events.send_blocking(TerminalTransportEvent::Output(answer))?;
+                    }
+                    if exits {
+                        events.send_blocking(TerminalTransportEvent::Exited {
+                            code: 0,
+                            signal: None,
+                        })?;
+                        return Ok(());
                     }
                 }
                 // A transfer's bytes are not echoed: the other end takes them.
@@ -276,7 +339,7 @@ impl TerminalTransport for FakeTerminalTransport {
                         outputs.front().cloned()
                     };
                     if let Some(output) = output {
-                        let _ = request.reply.send(Ok(output));
+                        let _ = request.reply.send(Ok(output.into_bytes()));
                     }
                 }
                 TerminalTransportCommand::OpenSftp(request) => {
@@ -290,6 +353,22 @@ impl TerminalTransport for FakeTerminalTransport {
                         stream: Box::new(stream),
                         fingerprint: format!("SHA256:fake-{}", self.run),
                     }));
+                }
+                TerminalTransportCommand::OpenExec(request) => {
+                    self.background_commands
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(request.command.clone());
+                    let outcome = self
+                        .background_outcomes
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .pop_front();
+                    if let Some(outcome) = outcome {
+                        let _ = request.reply.send(outcome.map(|outcome| {
+                            BackgroundCommand::new(move |_, _| Box::pin(async move { Ok(outcome) }))
+                        }));
+                    }
                 }
                 TerminalTransportCommand::SendBreak => {
                     self.breaks.fetch_add(1, Ordering::SeqCst);
@@ -423,11 +502,12 @@ pub fn remote_lifecycle(
 }
 
 /// Hands every remote terminal the same fake, recording the login each one
-/// was started with.
+/// was started with, and what its tab had typed and kept.
 #[derive(Default)]
 pub struct RecordingRemoteProvider {
     pub factory: Arc<FakeTerminalFactory>,
     pub logins: Mutex<Vec<HostLogin>>,
+    pub remembered: Mutex<Vec<RememberedSecrets>>,
 }
 
 impl RecordingRemoteProvider {
@@ -437,14 +517,31 @@ impl RecordingRemoteProvider {
             .unwrap_or_else(|error| error.into_inner())
             .clone()
     }
+
+    /// What each terminal started was given of its tab's typed secrets,
+    /// in order.
+    pub fn remembered(&self) -> Vec<RememberedSecrets> {
+        self.remembered
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
 }
 
 impl RemoteTerminalTransportProvider for RecordingRemoteProvider {
-    fn factory_for(&self, login: &HostLogin) -> SharedTerminalTransportFactory {
+    fn factory_for(
+        &self,
+        login: &HostLogin,
+        remembered: &RememberedSecrets,
+    ) -> SharedTerminalTransportFactory {
         self.logins
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(login.clone());
+        self.remembered
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(remembered.clone());
         self.factory.clone()
     }
 }

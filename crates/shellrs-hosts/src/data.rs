@@ -14,14 +14,15 @@ use crate::secrets::{
 use super::database::{now_millis, now_seconds};
 use super::private_key::{is_kept_in, moved_key, write_key_file};
 use super::{
-    AuthKind, BookmarkSide, Credential, CredentialDraft, CredentialId, CredentialKind,
+    AiProvider, AuthKind, BookmarkSide, Credential, CredentialDraft, CredentialId, CredentialKind,
     ForwardDraft, ForwardId, ForwardRule, GroupDraft, GroupId, GroupPathError, GroupPlan, Host,
     HostConnection, HostDatabase, HostDraft, HostGroup, HostId, HostLogin, HostLoginExt, HostNode,
-    HostOs, JumpLogin, LoginRoute, NodeDrop, Protocol, ProxyLogin, PublicId, Route, SavedTerminal,
-    SavedTerminalTab, SerialLine, Snippet, SnippetCategory, SnippetScope, StoredData, TelnetLogin,
-    TerminalGroup,
+    HostOs, JumpLogin, LoginRoute, NodeDrop, Protocol, ProxyCommandLogin, ProxyLogin, PublicId,
+    Route, SavedTerminal, SavedTerminalTab, SerialLine, Snippet, SnippetCategory, SnippetScope,
+    StoredData, TelnetLogin, TerminalGroup,
 };
 
+mod ai_providers;
 mod saved_terminals;
 mod snippets;
 mod sync;
@@ -41,7 +42,8 @@ pub use sync::{
 /// alone. The store keeps the copy in step: it takes it from the credential
 /// when a host is saved or loaded and rewrites it when the credential
 /// changes. The copy lives in memory only; the database keeps the user name
-/// on the credential alone.
+/// on the credential alone. A host can instead name its own user to log in
+/// as with the credential (issue #112), which the database keeps.
 ///
 /// Mutators mirror the change into the database and say what observers
 /// should know as [`HostEvent`]s, which whoever holds the data takes with
@@ -72,6 +74,9 @@ pub struct HostData {
     temporary: Vec<Host>,
     /// The temporary hosts a link from outside opened (外部连接).
     external: HashSet<HostId>,
+    /// The `address:port`s whose temporary hosts offer the old algorithms:
+    /// a temporary host there was allowed them once.
+    legacy_servers: HashSet<(String, u16)>,
     next_host_id: u64,
     next_group_id: u64,
     /// A fixture's hosts whose terminals are open from the start: the
@@ -94,6 +99,9 @@ pub struct HostData {
     next_snippet_id: u64,
     snippet_categories: Vec<SnippetCategory>,
     next_snippet_category_id: u64,
+    /// The AI assistant's model services, in list order.
+    ai_providers: Vec<AiProvider>,
+    next_ai_provider_id: u64,
     /// 项目's groups and the local terminals in them, each in the order
     /// made.
     terminal_groups: Vec<TerminalGroup>,
@@ -182,6 +190,12 @@ pub enum Change {
     HostOs,
     SidebarTool,
     DirectoryFollow,
+    SyncBrowsing,
+    StatusShown,
+    /// 历史命令 was told which of the host's history files to read.
+    HistoryFile,
+    /// A temporary connection's server allowed old algorithms.
+    LegacyServer,
     NewSnippet,
     SaveSnippet,
     DeleteSnippet,
@@ -189,6 +203,9 @@ pub enum Change {
     SaveSnippetCategory,
     DeleteSnippetCategory,
     MoveSnippetNode,
+    NewAiProvider,
+    SaveAiProvider,
+    DeleteAiProvider,
     NewTerminalGroup,
     SaveTerminalGroup,
     DeleteTerminalGroup,
@@ -259,16 +276,30 @@ pub enum HostEvent {
 pub struct SecretJob {
     secrets: SharedSecretStore,
     secret: SecretRef,
-    value: Option<Zeroizing<String>>,
+    value: SecretValue,
+}
+
+/// What a [`SecretJob`] writes.
+enum SecretValue {
+    Set(Zeroizing<String>),
+    Delete,
+    /// Whatever another entry holds, read first: a copied host's secret.
+    /// Nothing is written when it holds nothing.
+    CopyOf(SecretRef),
 }
 
 impl SecretJob {
     /// Write the secret, or delete it.
     pub fn run(self) -> SecretOutcome {
-        let writing = self.value.is_some();
+        let writing = !matches!(self.value, SecretValue::Delete);
         let result = match &self.value {
-            Some(value) => self.secrets.set(&self.secret, value),
-            None => self.secrets.delete(&self.secret),
+            SecretValue::Set(value) => self.secrets.set(&self.secret, value),
+            SecretValue::Delete => self.secrets.delete(&self.secret),
+            SecretValue::CopyOf(original) => match self.secrets.get(original) {
+                Ok(Some(value)) => self.secrets.set(&self.secret, &value),
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            },
         };
         SecretOutcome {
             secret: self.secret,
@@ -343,6 +374,7 @@ impl HostData {
             hosts: Vec::new(),
             temporary: Vec::new(),
             external: HashSet::new(),
+            legacy_servers: HashSet::new(),
             next_host_id: 1,
             next_group_id: 1,
             starting_terminals: Vec::new(),
@@ -357,6 +389,8 @@ impl HostData {
             next_snippet_id: 1,
             snippet_categories: Vec::new(),
             next_snippet_category_id: 1,
+            ai_providers: Vec::new(),
+            next_ai_provider_id: 1,
             terminal_groups: Vec::new(),
             next_terminal_group_id: 1,
             saved_terminals: Vec::new(),
@@ -447,6 +481,8 @@ impl HostData {
             saved_terminal_tabs,
             secret_edits,
             sync_pending,
+            ai_providers,
+            legacy_servers,
         } = database.load()?;
         let sync_state = database.sync_state()?;
         recent.truncate(MAX_RECENT);
@@ -460,13 +496,15 @@ impl HostData {
             bookmark_meta.insert((host, side, path.clone()), meta);
             bookmarks.entry((host, side)).or_default().push(path);
         }
-        // A host using a credential has no user name of its own on disk:
-        // memory keeps a copy of the credential's, taken here.
+        // A host using a credential has no user name of its own on disk,
+        // unless it logs in as another user with it: memory keeps a copy of
+        // the credential's, taken here.
         for host in &mut hosts {
-            let draft = normalized(&credentials, host.draft());
+            let (draft, follows) = normalized(&credentials, host.draft());
             host.user = draft.user;
             host.auth = draft.auth;
             host.credential = draft.credential;
+            host.user_from_credential = follows;
         }
         Ok(Self {
             next_group_id: groups.iter().map(|group| group.id.0).max().unwrap_or(0) + 1,
@@ -480,6 +518,8 @@ impl HostData {
                 .max()
                 .unwrap_or(0)
                 + 1,
+            next_ai_provider_id: ai_providers.iter().map(|p| p.id.0).max().unwrap_or(0) + 1,
+            ai_providers,
             next_terminal_group_id: terminal_groups.iter().map(|g| g.id.0).max().unwrap_or(0) + 1,
             next_saved_terminal_id: saved_terminals.iter().map(|t| t.id.0).max().unwrap_or(0) + 1,
             forwards,
@@ -493,6 +533,7 @@ impl HostData {
             hosts,
             temporary: Vec::new(),
             external: HashSet::new(),
+            legacy_servers: legacy_servers.into_iter().collect(),
             starting_terminals: Vec::new(),
             recent,
             bookmarks,
@@ -677,7 +718,8 @@ impl HostData {
     /// Connect to `draft` without saving it (临时连接): a temporary host the
     /// tabs find by id, kept in memory until [`Self::remove_temporary`], with
     /// `password` in memory too. It may log in with a saved credential; its
-    /// group, route and notes are not looked at, it goes directly.
+    /// group, route and notes are not looked at, it goes directly. It offers
+    /// the old algorithms where a temporary host was allowed them before.
     pub fn insert_temporary(
         &mut self,
         draft: HostDraft,
@@ -693,12 +735,20 @@ impl HostData {
         draft: HostDraft,
         password: Option<Zeroizing<String>>,
     ) -> HostId {
-        let mut draft = normalized(&self.credentials, draft);
+        let (mut draft, follows) = normalized(&self.credentials, draft);
         draft.group = None;
         draft.route = Route::Direct;
+        if draft.protocol.is_ssh()
+            && self
+                .legacy_servers
+                .contains(&(draft.address.to_string(), draft.port))
+        {
+            draft.legacy_algorithms = true;
+        }
         let id = HostId(self.next_host_id);
         self.next_host_id += 1;
         let mut host = Host::new(id, draft);
+        host.user_from_credential = follows;
         // What the external CLI knows it by while it lasts.
         host.public_id = self.unused_public_id();
         self.temporary.push(host);
@@ -770,6 +820,31 @@ impl HostData {
             current = self.group(parent).and_then(|group| group.parent);
         }
         chain
+    }
+
+    /// Every group in the order the host tree lists them: depth first, each
+    /// level's groups by their place, a group before those in it.
+    pub fn groups_in_tree_order(&self) -> Vec<GroupId> {
+        fn under(groups: &[HostGroup], parent: Option<GroupId>, out: &mut Vec<GroupId>) {
+            // A cycle the store never makes cannot nest deeper than this.
+            if out.len() > groups.len() {
+                return;
+            }
+            let mut children: Vec<&HostGroup> = groups
+                .iter()
+                .filter(|group| group.parent == parent)
+                .collect();
+            children.sort_by_key(|group| (group.sort_order, group.id));
+            for group in children {
+                if !out.contains(&group.id) {
+                    out.push(group.id);
+                    under(groups, Some(group.id), out);
+                }
+            }
+        }
+        let mut order = Vec::with_capacity(self.groups.len());
+        under(&self.groups, None, &mut order);
+        order
     }
 
     /// The group's full path, e.g. `生产 / 数据库`, as the forms list it.
@@ -872,12 +947,13 @@ impl HostData {
     }
 
     pub fn insert_unnotified(&mut self, draft: HostDraft) -> HostId {
-        let mut draft = normalized(&self.credentials, draft);
+        let (mut draft, follows) = normalized(&self.credentials, draft);
         draft.route = self.normalized_route(draft.route, None);
         let sort_order = self.last_host_order(draft.group, None);
         let id = HostId(self.next_host_id);
         self.next_host_id += 1;
         let mut host = Host::new(id, draft);
+        host.user_from_credential = follows;
         host.public_id = self.unused_public_id();
         host.sort_order = sort_order;
         host.edited_ms = edited_after(0);
@@ -908,6 +984,8 @@ impl HostData {
     /// login is the next connection's, as in Xshell.
     pub fn update(&mut self, id: HostId, draft: HostDraft) -> bool {
         let previous = self.connection(id);
+        let had_codes = self.totp_secret_of(id);
+        let had_hidden = self.hidden_rule_secrets_of(id);
         let updated = self.update_unnotified(id, draft);
         if updated {
             if let Some(host) = self.host(id) {
@@ -919,9 +997,35 @@ impl HostData {
                 // entry is an orphan unless another host still uses it.
                 self.forget_passwords_of(&previous);
             }
+            // Codes turned off take their secret with them.
+            if let Some(secret) = had_codes.filter(|_| self.totp_secret_of(id).is_none()) {
+                self.save_secret(secret, None);
+            }
+            // So does a login rule that no longer hides what it sends.
+            let hidden = self.hidden_rule_secrets_of(id);
+            for secret in had_hidden {
+                if !hidden.contains(&secret) {
+                    self.save_secret(secret, None);
+                }
+            }
             self.changed();
         }
         updated
+    }
+
+    /// The keychain entries of what `id`'s login rules send hidden.
+    fn hidden_rule_secrets_of(&self, id: HostId) -> Vec<SecretRef> {
+        self.saved_host(id)
+            .map(Host::hidden_rule_secrets)
+            .unwrap_or_default()
+    }
+
+    /// The keychain entry of the one-time codes `id` fills in, for a host
+    /// that does.
+    fn totp_secret_of(&self, id: HostId) -> Option<SecretRef> {
+        self.saved_host(id)
+            .filter(|host| host.totp.is_some() && host.is_ssh())
+            .map(Host::totp_secret)
     }
 
     /// A draft of another protocol is taken, except that an SSH host other
@@ -933,7 +1037,7 @@ impl HostData {
         }) {
             return false;
         }
-        let mut draft = normalized(&self.credentials, draft);
+        let (mut draft, follows) = normalized(&self.credentials, draft);
         draft.route = self.normalized_route(draft.route, Some(id));
         let new_order = self.last_host_order(draft.group, Some(id));
         let Some(host) = self.hosts.iter_mut().find(|s| s.id == id) else {
@@ -943,15 +1047,23 @@ impl HostData {
         // drop them.
         let (os, sidebar_tool) = (host.os, host.sidebar_tool.clone());
         let directory_follow = host.directory_follow;
+        let sync_browsing = host.sync_browsing;
+        let status_shown = host.status_shown;
+        let history_file = host.history_file.take();
         let sort_order = host.sort_order;
         let old_group = host.group;
         let public_id = host.public_id.clone();
         let edited_ms = host.edited_ms;
         *host = Host::new(id, draft);
+        host.user_from_credential = follows;
         host.public_id = public_id;
         host.os = os;
         host.sidebar_tool = sidebar_tool;
         host.directory_follow = directory_follow;
+        host.sync_browsing = sync_browsing;
+        host.status_shown = status_shown;
+        // Only an SSH host has 历史命令.
+        host.history_file = history_file.filter(|_| host.is_ssh());
         host.sort_order = if host.group == old_group {
             sort_order
         } else {
@@ -967,6 +1079,8 @@ impl HostData {
     /// not drop a working connection behind it.
     pub fn remove(&mut self, id: HostId) -> bool {
         let connection = self.connection(id);
+        let codes = self.totp_secret_of(id);
+        let hidden = self.hidden_rule_secrets_of(id);
         let emptied = self.jumping_through(&[id]);
         let removed = self.remove_unnotified(id);
         if removed {
@@ -974,6 +1088,9 @@ impl HostData {
             self.write_hops_emptied(&emptied);
             if let Some(connection) = connection {
                 self.forget_passwords_of(&connection);
+            }
+            for secret in codes.into_iter().chain(hidden) {
+                self.save_secret(secret, None);
             }
             self.changed();
         }
@@ -1019,6 +1136,19 @@ impl HostData {
                 db.save_tree_order(&self.groups, &self.hosts)
             });
         }
+        // The copy fills in the same codes, from a secret of its own.
+        if let Some((original, secret)) = self.totp_secret_of(id).zip(self.totp_secret_of(copy)) {
+            self.copy_secret(original, secret);
+        }
+        // And sends what its rules hide from secrets of its own.
+        let hidden = self
+            .hidden_rule_secrets_of(id)
+            .into_iter()
+            .zip(self.hidden_rule_secrets_of(copy))
+            .collect::<Vec<_>>();
+        for (original, secret) in hidden {
+            self.copy_secret(original, secret);
+        }
         self.changed();
         Some(copy)
     }
@@ -1031,14 +1161,19 @@ impl HostData {
         // and opens the sidebar as the original does.
         let (os, sidebar_tool) = (self.hosts[ix].os, self.hosts[ix].sidebar_tool.clone());
         let directory_follow = self.hosts[ix].directory_follow;
+        let sync_browsing = self.hosts[ix].sync_browsing;
+        let history_file = self.hosts[ix].history_file.clone();
         let copy_id = HostId(self.next_host_id);
         self.next_host_id += 1;
         let mut copy = Host::new(copy_id, draft);
+        copy.user_from_credential = self.hosts[ix].user_from_credential;
         // A copy is another host, so a third party must not confuse the two.
         copy.public_id = self.unused_public_id();
         copy.os = os;
         copy.sidebar_tool = sidebar_tool;
         copy.directory_follow = directory_follow;
+        copy.sync_browsing = sync_browsing;
+        copy.history_file = history_file;
         copy.sort_order = self.hosts[ix].sort_order + 1;
         copy.edited_ms = edited_after(0);
         for host in &mut self.hosts {
@@ -1443,11 +1578,11 @@ impl HostData {
         // A temporary host's password is its own, never a saved host's for
         // the same `user@host:port` (a password credential's is still the
         // credential's); and a bastion host that opened a link gets the
-        // terminal alone.
+        // terminal alone, as does a host set to (网络设备 / 受限 Shell).
         if self.is_temporary(host.id) && matches!(login.password, SecretRef::Password { .. }) {
             login.password = SecretRef::temporary(host.id.0);
         }
-        login.shell_only = self.is_external(host.id);
+        login.shell_only = self.is_external(host.id) || (host.shell_only && host.is_ssh());
         login
     }
 
@@ -1456,23 +1591,40 @@ impl HostData {
         HostLogin::of(host, host.credential.and_then(|id| self.credential(id)))
     }
 
-    /// `route` with every jump host's login looked up. A jump host is
-    /// reached through the one before it, so its own route plays no part.
+    /// `route` with every jump host's login looked up. The first jump host is
+    /// reached from this computer, so its own proxy or `ProxyCommand` applies;
+    /// every hop after it is reached through the one before it.
     pub fn route_login(&self, route: &Route) -> LoginRoute {
         match route {
             Route::Direct => LoginRoute::Direct,
             Route::Jump(hops) => LoginRoute::Jump(
                 hops.iter()
-                    .map(|hop| match hop.and_then(|id| self.saved_host(id)) {
-                        Some(host) => JumpLogin::Host {
-                            name: host.name.to_string(),
-                            login: Box::new(self.direct_login(host)),
-                        },
+                    .enumerate()
+                    .map(|(ix, hop)| match hop.and_then(|id| self.saved_host(id)) {
+                        Some(host) => {
+                            let mut login = self.direct_login(host);
+                            if ix == 0 {
+                                login.route = match &host.route {
+                                    Route::Proxy(proxy) => {
+                                        LoginRoute::Proxy(ProxyLogin::from(proxy))
+                                    }
+                                    Route::ProxyCommand(proxy) => {
+                                        LoginRoute::ProxyCommand(ProxyCommandLogin::from(proxy))
+                                    }
+                                    Route::Direct | Route::Jump(_) => LoginRoute::Direct,
+                                };
+                            }
+                            JumpLogin::Host {
+                                name: host.name.to_string(),
+                                login: Box::new(login),
+                            }
+                        }
                         None => JumpLogin::Deleted,
                     })
                     .collect(),
             ),
             Route::Proxy(proxy) => LoginRoute::Proxy(ProxyLogin::from(proxy)),
+            Route::ProxyCommand(proxy) => LoginRoute::ProxyCommand(ProxyCommandLogin::from(proxy)),
         }
     }
 
@@ -1635,7 +1787,7 @@ impl HostData {
         self.sync_revision += 1;
         let user = credential.user.clone();
         for host in self.hosts.iter_mut().chain(&mut self.temporary) {
-            if host.credential == Some(id) {
+            if host.credential == Some(id) && host.user_from_credential {
                 host.user = user.clone();
             }
         }
@@ -1694,6 +1846,7 @@ impl HostData {
         for host in self.hosts.iter_mut().chain(&mut self.temporary) {
             if host.credential == Some(id) {
                 host.credential = None;
+                host.user_from_credential = false;
                 host.auth = auth;
                 host.edited_ms = edited_ms;
                 released.push(host.id);
@@ -1851,6 +2004,15 @@ impl HostData {
             return Vec::new();
         }
         let passwords = self.passwords_of(&self.hosts_under(id));
+        let codes: Vec<SecretRef> = self
+            .hosts_under(id)
+            .into_iter()
+            .flat_map(|host| {
+                self.totp_secret_of(host)
+                    .into_iter()
+                    .chain(self.hidden_rule_secrets_of(host))
+            })
+            .collect();
         let emptied = self.jumping_through(&self.hosts_under(id));
         let removed = self.remove_group_unnotified(id);
         // One delete mirrors the whole subtree: both foreign keys cascade.
@@ -1858,6 +2020,9 @@ impl HostData {
         self.write_hops_emptied(&emptied);
         for password in passwords {
             self.forget_password(password);
+        }
+        for secret in codes {
+            self.save_secret(secret, None);
         }
         self.changed();
         removed
@@ -1987,6 +2152,165 @@ impl HostData {
         true
     }
 
+    /// 允许旧算法 for `id`, as the user chose when its server had nothing
+    /// newer to agree on (issue #4). A saved host keeps it, and syncs it,
+    /// as when ticked in its form; a temporary host has it while it lasts,
+    /// and every temporary host at its `address:port` from then on, on
+    /// this computer. Returns whether it changed: not for a host that
+    /// already allows them, or that is not SSH.
+    pub fn allow_legacy_algorithms(&mut self, id: HostId) -> bool {
+        let Some(host) = self
+            .host(id)
+            .filter(|host| host.is_ssh() && !host.legacy_algorithms)
+        else {
+            return false;
+        };
+        if !self.is_temporary(id) {
+            let draft = host.draft().with_legacy_algorithms(true);
+            return self.update(id, draft);
+        }
+        let server = (host.address.to_string(), host.port);
+        if let Some(host) = self.host_mut(id) {
+            host.legacy_algorithms = true;
+        }
+        if self.legacy_servers.insert(server.clone()) {
+            let (address, port) = server;
+            self.persist(Change::LegacyServer, |db| {
+                db.insert_legacy_server(&address, port)
+            });
+        }
+        self.changed();
+        true
+    }
+
+    /// Read `file` in the host's 历史命令 from now on, as the user picked
+    /// it among the history files the host has; `None` for the one the app
+    /// finds. A saved host keeps it and syncs it, as an edit; a temporary
+    /// host has it while it lasts. Only an SSH host has 历史命令, and only
+    /// a file [`shellrs_sync::is_history_file`] takes goes into its command.
+    /// Returns whether it changed.
+    pub fn set_host_history_file(&mut self, id: HostId, file: Option<SharedString>) -> bool {
+        if !self.set_host_history_file_unnotified(id, file) {
+            return false;
+        }
+        if let Some(host) = self.saved_host(id) {
+            let (file, edited_ms) = (host.history_file.clone(), host.edited_ms);
+            self.persist(Change::HistoryFile, |db| {
+                db.set_host_history_file(id, file.as_deref(), edited_ms)
+            });
+        }
+        self.changed();
+        true
+    }
+
+    /// Returns whether the file changed.
+    pub fn set_host_history_file_unnotified(
+        &mut self,
+        id: HostId,
+        file: Option<SharedString>,
+    ) -> bool {
+        if file
+            .as_deref()
+            .is_some_and(|file| !shellrs_sync::is_history_file(file))
+        {
+            return false;
+        }
+        let saved = !self.is_temporary(id);
+        let Some(host) = self.host_mut(id).filter(|host| host.is_ssh()) else {
+            return false;
+        };
+        if host.history_file == file {
+            return false;
+        }
+        host.history_file = file;
+        if saved {
+            host.edited_ms = edited_after(host.edited_ms);
+            self.sync_revision += 1;
+        }
+        true
+    }
+
+    /// Remember 同步浏览 as the user switched it in one of the host's SFTP
+    /// tabs, for the host's next ones. Only a saved host keeps it for the
+    /// next launch.
+    pub fn set_host_sync_browsing(&mut self, id: HostId, on: bool) {
+        if !self.set_host_sync_browsing_unnotified(id, on) {
+            return;
+        }
+        if !self.is_temporary(id) {
+            self.persist(Change::SyncBrowsing, |db| db.set_host_sync_browsing(id, on));
+        }
+        self.changed();
+    }
+
+    /// Returns whether the remembered switch changed.
+    pub fn set_host_sync_browsing_unnotified(&mut self, id: HostId, on: bool) -> bool {
+        let Some(host) = self.host_mut(id) else {
+            return false;
+        };
+        if host.sync_browsing == on {
+            return false;
+        }
+        host.sync_browsing = on;
+        true
+    }
+
+    /// Put `hosts` on 状态 or take them off it (在状态页中显示): a host's
+    /// menu does one, or all those picked. Only saved hosts: a temporary
+    /// one has no card. Written in one go.
+    pub fn set_hosts_status_shown(&mut self, hosts: Vec<HostId>, shown: bool) {
+        let changed = self.set_hosts_status_shown_unnotified(&hosts, shown);
+        if changed.is_empty() {
+            return;
+        }
+        self.persist(Change::StatusShown, |db| {
+            db.set_hosts_status_shown(&changed, shown)
+        });
+        self.changed();
+    }
+
+    /// The saved hosts among `hosts` whose place on 状态 changed.
+    pub fn set_hosts_status_shown_unnotified(
+        &mut self,
+        hosts: &[HostId],
+        shown: bool,
+    ) -> Vec<HostId> {
+        let mut changed = Vec::new();
+        for host in &mut self.hosts {
+            if host.status_shown != shown && hosts.contains(&host.id) {
+                host.status_shown = shown;
+                changed.push(host.id);
+            }
+        }
+        changed
+    }
+
+    /// The hosts 状态 shows, in the host tree's order: the SSH hosts put
+    /// there, group by group as the tree lists them, ungrouped ones last.
+    pub fn status_hosts(&self) -> Vec<&Host> {
+        self.hosts_in_tree_order()
+            .into_iter()
+            .filter(|host| host.status_shown && host.is_ssh())
+            .collect()
+    }
+
+    /// Every saved host, group by group as the tree lists them and in each
+    /// group in its order, the ungrouped ones last: lists outside the tree
+    /// that should read like it, as 状态 and its host picker.
+    pub fn hosts_in_tree_order(&self) -> Vec<&Host> {
+        let mut hosts: Vec<&Host> = self.hosts.iter().collect();
+        let groups = self.groups_in_tree_order();
+        let place = |host: &Host| {
+            let group = host
+                .group
+                .and_then(|group| groups.iter().position(|g| *g == group))
+                .unwrap_or(groups.len());
+            (group, host.sort_order)
+        };
+        hosts.sort_by_key(|host| (place(host), host.id));
+        hosts
+    }
+
     /// Where passwords are read from. The host form uses this to pre-fill
     /// its field; the workspace hands it to the SSH provider.
     pub fn secrets(&self) -> SharedSecretStore {
@@ -2101,8 +2425,22 @@ impl HostData {
         SecretJob {
             secrets: self.secrets(),
             secret,
-            value: value.map(Zeroizing::new),
+            value: match value {
+                Some(value) => SecretValue::Set(Zeroizing::new(value)),
+                None => SecretValue::Delete,
+            },
         }
+    }
+
+    /// Queue a copy of `original`'s secret into `secret`, as
+    /// [`Self::save_secret`] queues a write.
+    fn copy_secret(&mut self, original: SecretRef, secret: SecretRef) {
+        let job = SecretJob {
+            secrets: self.secrets(),
+            secret,
+            value: SecretValue::CopyOf(original),
+        };
+        self.secret_jobs.push(job);
     }
 
     /// The keychain writes waiting to run, oldest first.
@@ -2340,38 +2678,62 @@ impl HostData {
     }
 }
 
-/// `draft` as the store keeps it. A host using a credential logs in as
-/// the credential's user and keeps nothing of its own login; one naming a
+/// `draft` as the store keeps it, and whether its user is the credential's.
+/// A host using a credential keeps nothing of its own login but, perhaps,
+/// the user it logs in as with it: a draft naming none, or the credential's
+/// own, logs in as the credential's user and follows it. One naming a
 /// credential that is not there logs in on its own. A Telnet host is kept
 /// as an SSH one: its credential is its 自动登录's.
-fn normalized(credentials: &[Credential], mut draft: HostDraft) -> HostDraft {
+fn normalized(credentials: &[Credential], mut draft: HostDraft) -> (HostDraft, bool) {
     if draft.protocol.is_serial() {
         // Nothing of a login: no credential to count it as a user of, no
         // jump hosts to keep alive.
         draft.credential = None;
         draft.route = Route::Direct;
-        return draft;
+        return (draft, false);
     }
     let credential = draft
         .credential
         .and_then(|id| credentials.iter().find(|credential| credential.id == id));
+    let user = draft.user.trim().to_string();
     match credential {
         Some(credential) => {
-            draft.user = credential.user.clone();
             draft.auth = AuthKind::default();
+            if user.is_empty() || user == credential.user.as_ref() {
+                draft.user = credential.user.clone();
+                return (draft, true);
+            }
+            draft.user = user.into();
         }
-        None => draft.credential = None,
+        None => {
+            // A draft that left the user to a credential that has gone.
+            if draft.credential.is_some() && user.is_empty() && !draft.protocol.is_telnet() {
+                draft.user = super::DEFAULT_USER.into();
+            }
+            draft.credential = None;
+        }
     }
-    draft
+    (draft, false)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ForwardEndpoint, ForwardKind, LoginMethod, ProxyKind, ProxySettings};
+    use super::super::{
+        ForwardEndpoint, ForwardKind, LoginMethod, ProxyKind, ProxySettings, SerialSettings,
+        TotpSettings,
+    };
     use super::*;
+    use crate::{Backspace, Charset, LoginRule, RuleSend, SendDelay, TelnetRule};
 
     fn draft(name: &str, group: Option<GroupId>) -> HostDraft {
         HostDraft::new(name, "10.0.0.1", 22, "root", AuthKind::Password, group)
+    }
+
+    /// A host using `credential` as the host form commits one whose user is
+    /// left empty: as the credential's user.
+    fn using(name: &str, credential: CredentialId) -> HostDraft {
+        HostDraft::new(name, "10.0.0.1", 22, "", AuthKind::Password, None)
+            .with_credential(credential)
     }
 
     /// What the user changes is dated, each time anew, for sync to tell an
@@ -2699,7 +3061,7 @@ mod tests {
     fn a_host_using_a_credential_logs_in_as_its_user() {
         let mut store = HostData::empty();
         let credential = password_credential(&mut store, "deploy");
-        let mut form = draft("web", None).with_credential(credential);
+        let mut form = using("web", credential);
         // Whatever the form still held of its own login is dropped.
         form.auth = AuthKind::NoPassword;
         let web = store.insert_unnotified(form);
@@ -2720,7 +3082,7 @@ mod tests {
     #[test]
     fn a_draft_naming_a_missing_credential_is_saved_as_manual() {
         let mut store = HostData::empty();
-        let web = store.insert_unnotified(draft("web", None).with_credential(CredentialId(9)));
+        let web = store.insert_unnotified(using("web", CredentialId(9)));
         let host = store.host(web).unwrap();
         assert_eq!(host.credential, None);
         assert_eq!(host.user.as_ref(), "root");
@@ -2730,7 +3092,7 @@ mod tests {
     fn renaming_a_credentials_user_renames_every_host_using_it() {
         let mut store = HostData::empty();
         let credential = password_credential(&mut store, "deploy");
-        let web = store.insert_unnotified(draft("web", None).with_credential(credential));
+        let web = store.insert_unnotified(using("web", credential));
         let db = store.insert_unnotified(draft("db", None));
 
         let mut edited = store.credential(credential).unwrap().draft();
@@ -2749,7 +3111,7 @@ mod tests {
     fn changing_only_a_credentials_name_changes_no_login() {
         let mut store = HostData::empty();
         let credential = password_credential(&mut store, "deploy");
-        let web = store.insert_unnotified(draft("web", None).with_credential(credential));
+        let web = store.insert_unnotified(using("web", credential));
         let before = store.login(web);
         let keychain_id = store.credential(credential).unwrap().keychain_id.clone();
 
@@ -2770,7 +3132,7 @@ mod tests {
         let credential = store.insert_credential_unnotified(
             CredentialDraft::new("部署", CredentialKind::Key, "deploy").with_key_path("/tmp/id"),
         );
-        let web = store.insert_unnotified(draft("web", None).with_credential(credential));
+        let web = store.insert_unnotified(using("web", credential));
         let db = store.insert_unnotified(draft("db", None));
 
         assert_eq!(store.remove_credential_unnotified(credential), [web]);
@@ -2785,7 +3147,7 @@ mod tests {
 
         // Without its password, it asks for one.
         let credential = password_credential(&mut store, "deploy");
-        let api = store.insert_unnotified(draft("api", None).with_credential(credential));
+        let api = store.insert_unnotified(using("api", credential));
         store.remove_credential_unnotified(credential);
         assert_eq!(store.host(api).unwrap().auth, AuthKind::Password);
     }
@@ -2794,7 +3156,7 @@ mod tests {
     fn a_copy_of_a_host_uses_the_same_credential() {
         let mut store = HostData::empty();
         let credential = password_credential(&mut store, "deploy");
-        let web = store.insert_unnotified(draft("web", None).with_credential(credential));
+        let web = store.insert_unnotified(using("web", credential));
         let copy = store.duplicate_unnotified(web, "copy".into()).unwrap();
         assert_eq!(store.host(copy).unwrap().credential, Some(credential));
         assert_eq!(store.hosts_using(credential).count(), 2);
@@ -2808,7 +3170,7 @@ mod tests {
         let endpoint = store.host(web).unwrap().password_secret();
         assert!(store.password_in_use(&endpoint));
 
-        store.update_unnotified(web, draft("web", None).with_credential(credential));
+        store.update_unnotified(web, using("web", credential));
         // Same user, host and port, but the password comes from elsewhere.
         assert_eq!(store.host(web).unwrap().password_secret(), endpoint);
         assert!(!store.password_in_use(&endpoint));
@@ -2826,6 +3188,7 @@ mod tests {
         database.insert_credential(&credential).unwrap();
         let mut stale = Host::new(HostId(1), draft("web", None));
         stale.credential = Some(credential.id);
+        stale.user_from_credential = true;
         stale.auth = AuthKind::NoPassword;
         database.insert_host(&stale).unwrap();
 
@@ -3094,6 +3457,144 @@ mod tests {
         assert_eq!(follow_of(&reopened, saved), Some(true));
     }
 
+    /// 状态's hosts: kept for the next launch, out of the host form's way
+    /// and of what syncs, in the host tree's order, SSH ones only.
+    #[test]
+    fn status_shows_the_hosts_put_on_it_in_the_trees_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shellrs.db");
+        let mut store = HostData::load(HostDatabase::open(&path).unwrap()).unwrap();
+        let prod = store.insert_group(GroupDraft::new("prod", None));
+        let db_group = store.insert_group(GroupDraft::new("db", Some(prod)));
+        let dev = store.insert_group(GroupDraft::new("dev", None));
+        let loose = store.insert(draft("loose", None));
+        let dev_web = store.insert(draft("dev-web", Some(dev)));
+        let prod_web = store.insert(draft("prod-web", Some(prod)));
+        let mysql = store.insert(draft("mysql", Some(db_group)));
+        let switch = store.insert(HostDraft::telnet("switch", "10.0.0.5", 23, Some(prod)));
+        let temporary = store.insert_temporary(draft("quick", None), None);
+        let names = |store: &HostData| -> Vec<String> {
+            store
+                .status_hosts()
+                .iter()
+                .map(|host| host.name.to_string())
+                .collect()
+        };
+        assert!(names(&store).is_empty());
+        let edited = store.host(prod_web).unwrap().edited_ms;
+        let revision = store.sync_revision;
+        store.set_hosts_status_shown(
+            vec![loose, dev_web, prod_web, mysql, switch, temporary],
+            true,
+        );
+        // Groups as the tree lists them, a group before those in it, the
+        // ungrouped last; a Telnet host has no card, nor a temporary one.
+        assert_eq!(names(&store), ["prod-web", "mysql", "dev-web", "loose"]);
+        assert_eq!(store.groups_in_tree_order(), [prod, db_group, dev]);
+        // Not an edit: nothing to sync.
+        assert_eq!(store.host(prod_web).unwrap().edited_ms, edited);
+        assert_eq!(store.sync_revision, revision);
+        assert!(
+            store
+                .set_hosts_status_shown_unnotified(&[loose, mysql], true)
+                .is_empty()
+        );
+
+        // The form does not own it.
+        store.update(prod_web, draft("prod-web-renamed", Some(prod)));
+        assert!(store.host(prod_web).unwrap().status_shown);
+        store.set_hosts_status_shown(vec![dev_web, loose], false);
+        let reopened = HostData::load(HostDatabase::open(&path).unwrap()).unwrap();
+        assert_eq!(names(&reopened), ["prod-web-renamed", "mysql"]);
+    }
+
+    #[test]
+    fn the_sync_browsing_switch_is_kept_for_the_next_launch_edits_and_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shellrs.db");
+        let mut store = HostData::load(HostDatabase::open(&path).unwrap()).unwrap();
+        let saved = store.insert(draft("web", None));
+        let temporary = store.insert_temporary(draft("quick", None), None);
+        let on = |store: &HostData, id| store.host(id).is_some_and(|host| host.sync_browsing);
+        assert!(!on(&store, saved));
+        store.set_host_sync_browsing(saved, true);
+        store.set_host_sync_browsing(temporary, true);
+        assert!(on(&store, temporary));
+        assert!(!store.set_host_sync_browsing_unnotified(saved, true));
+        assert!(!store.set_host_sync_browsing_unnotified(HostId(99), true));
+        let reopened = HostData::load(HostDatabase::open(&path).unwrap()).unwrap();
+        assert!(on(&reopened, saved));
+        assert!(reopened.host(temporary).is_none());
+
+        // The form does not own it, and a copy goes to the same machine.
+        store.update(saved, draft("web-renamed", None));
+        assert!(on(&store, saved));
+        let copy = store.duplicate_unnotified(saved, "copy".into()).unwrap();
+        assert!(on(&store, copy));
+        store.set_host_sync_browsing(saved, false);
+        let reopened = HostData::load(HostDatabase::open(&path).unwrap()).unwrap();
+        assert!(!on(&reopened, saved));
+    }
+
+    #[test]
+    fn a_host_can_log_in_as_another_user_with_its_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shellrs.db");
+        let mut store = HostData::load(HostDatabase::open(&path).unwrap()).unwrap();
+        let key = store.insert_credential(
+            CredentialDraft::new("部署", CredentialKind::Key, "deploy").with_key_path("/tmp/id"),
+        );
+        let mut as_admin = using("web", key);
+        as_admin.user = " admin ".into();
+        let web = store.insert(as_admin);
+        let api = store.insert(using("api", key));
+        // Naming the credential's own user is leaving it to the credential.
+        let mut as_deploy = using("db", key);
+        as_deploy.user = "deploy".into();
+        let db = store.insert(as_deploy);
+        let user = |store: &HostData, id| {
+            let host = store.host(id).unwrap();
+            (host.user.to_string(), host.user_from_credential)
+        };
+        assert_eq!(user(&store, web), ("admin".into(), false));
+        assert_eq!(user(&store, api), ("deploy".into(), true));
+        assert_eq!(user(&store, db), ("deploy".into(), true));
+        let login = store.login(web).unwrap();
+        assert_eq!(
+            (login.user.as_str(), login.method),
+            ("admin", LoginMethod::Key)
+        );
+        assert_eq!(store.host(web).unwrap().endpoint(), "admin@10.0.0.1:22");
+
+        // The credential's user changes the hosts that use it as theirs.
+        let mut renamed = store.credential(key).unwrap().draft();
+        renamed.user = "ops".into();
+        store.update_credential(key, renamed);
+        assert_eq!(user(&store, web), ("admin".into(), false));
+        assert_eq!(user(&store, api), ("ops".into(), true));
+        let reopened = HostData::load(HostDatabase::open(&path).unwrap()).unwrap();
+        assert_eq!(user(&reopened, web), ("admin".into(), false));
+        assert_eq!(user(&reopened, api), ("ops".into(), true));
+
+        // An edit and a copy keep it; the form's draft names it.
+        let mut edited = store.host(web).unwrap().draft();
+        assert_eq!(edited.user.as_ref(), "admin");
+        edited.name = "web-01".into();
+        store.update(web, edited);
+        let copy = store.duplicate(web, "web-02".into()).unwrap();
+        assert_eq!(user(&store, copy), ("admin".into(), false));
+        let copy_of_api = store.duplicate(api, "api-02".into()).unwrap();
+        assert_eq!(user(&store, copy_of_api), ("ops".into(), true));
+
+        // Without the credential, it logs in on its own as the same user.
+        store.remove_credential(key);
+        assert_eq!(user(&store, web), ("admin".into(), false));
+        assert_eq!(user(&store, api), ("ops".into(), false));
+        let reopened = HostData::load(HostDatabase::open(&path).unwrap()).unwrap();
+        assert_eq!(reopened.host(web).unwrap().credential, None);
+        assert_eq!(user(&reopened, web), ("admin".into(), false));
+    }
+
     #[test]
     fn probing_an_unknown_host_changes_nothing() {
         let mut store = HostData::empty();
@@ -3178,7 +3679,7 @@ mod tests {
                 "阿里云99",
                 "120.25.220.186",
                 22,
-                "root",
+                "",
                 AuthKind::Password,
                 None,
             )
@@ -3221,6 +3722,55 @@ mod tests {
                 ("阿里云99", "jumper", LoginMethod::Agent, LoginRoute::Direct),
                 ("禅道", "ops", LoginMethod::NoPassword, LoginRoute::Direct),
             ]
+        );
+    }
+
+    #[test]
+    fn the_first_jump_host_keeps_its_own_proxy_or_proxy_command_route() {
+        use crate::model::{ProxyCommandSettings, ProxyKind, ProxySettings};
+        let mut store = HostData::empty();
+        let http_proxy = ProxySettings::new(ProxyKind::Http, "127.0.0.1", 10801).with_user("me");
+        let socks_proxy = ProxySettings::new(ProxyKind::Socks5, "127.0.0.1", 10808);
+        let first = store
+            .insert_unnotified(draft("nas-wg", None).with_route(Route::Proxy(http_proxy.clone())));
+        let second =
+            store.insert_unnotified(draft("inner", None).with_route(Route::Proxy(socks_proxy)));
+        let target = store
+            .insert_unnotified(draft("router", None).with_route(jump_through(&[first, second])));
+
+        let LoginRoute::Jump(hops) = store.login(target).unwrap().route else {
+            panic!("expected a jump route");
+        };
+        let routes: Vec<_> = hops
+            .into_iter()
+            .map(|hop| match hop {
+                JumpLogin::Host { login, .. } => login.route,
+                JumpLogin::Deleted => panic!("unexpected deleted hop"),
+            })
+            .collect();
+        assert_eq!(
+            routes,
+            [
+                LoginRoute::Proxy(ProxyLogin::from(&http_proxy)),
+                LoginRoute::Direct,
+            ]
+        );
+
+        // ProxyCommand on the first jump host is also preserved.
+        let cmd = ProxyCommandSettings::new("cloudflared access ssh --hostname %h");
+        let cf_jump = store
+            .insert_unnotified(draft("cf-jump", None).with_route(Route::ProxyCommand(cmd.clone())));
+        let behind_cf =
+            store.insert_unnotified(draft("app", None).with_route(jump_through(&[cf_jump])));
+        let LoginRoute::Jump(hops) = store.login(behind_cf).unwrap().route else {
+            panic!("expected a jump route");
+        };
+        let [JumpLogin::Host { login, .. }] = hops.as_slice() else {
+            panic!("expected one hop");
+        };
+        assert_eq!(
+            login.route,
+            LoginRoute::ProxyCommand(ProxyCommandLogin::from(&cmd))
         );
     }
 
@@ -3616,10 +4166,8 @@ mod tests {
             draft("typed", Some(GroupId(9))).with_route(Route::Jump(vec![Some(saved)])),
             Some(Zeroizing::new("p@ss".into())),
         );
-        let with_ops =
-            store.insert_temporary_unnotified(draft("with-ops", None).with_credential(ops), None);
-        let with_key = store
-            .insert_temporary_unnotified(draft("with-key", None).with_credential(deploy), None);
+        let with_ops = store.insert_temporary_unnotified(using("with-ops", ops), None);
+        let with_key = store.insert_temporary_unnotified(using("with-key", deploy), None);
         assert_eq!(store.hosts().len(), 1);
         let host = store.host(typed).unwrap();
         assert_eq!((host.group, &host.route), (None, &Route::Direct));
@@ -3650,6 +4198,128 @@ mod tests {
         assert_eq!(store.remove_credential_unnotified(deploy), [with_key]);
         let host = store.host(with_key).unwrap();
         assert_eq!((host.credential, host.user.as_ref()), (None, "deploy"));
+    }
+
+    #[test]
+    fn the_history_file_picked_is_an_edit_the_host_keeps() {
+        let mut store = HostData::load(HostDatabase::in_memory().unwrap()).unwrap();
+        let web = store.insert(draft("web", None));
+        let edited = store.host(web).unwrap().edited_ms;
+        let picked = || Some(SharedString::from("~/.zhistory"));
+        assert!(store.set_host_history_file(web, picked()));
+        // Once.
+        assert!(!store.set_host_history_file(web, picked()));
+        let host = store.host(web).unwrap();
+        assert_eq!(host.history_file, picked());
+        // An edit the user made, which syncs.
+        assert!(host.edited_ms > edited);
+        let saved = |store: &HostData| {
+            let loaded = store.database.as_ref().unwrap().load().unwrap();
+            let host = loaded
+                .hosts
+                .into_iter()
+                .find(|host| host.id == web)
+                .unwrap();
+            (host.history_file, host.edited_ms)
+        };
+        assert_eq!(
+            saved(&store),
+            (picked(), store.host(web).unwrap().edited_ms)
+        );
+
+        // Never a file that would say something to the shell it is read in.
+        assert!(!store.set_host_history_file(web, Some("~/$(id)".into())));
+        assert_eq!(store.host(web).unwrap().history_file, picked());
+
+        // The form keeps it, and a copy reads the same file.
+        let renamed = store.host(web).unwrap().draft().with_notes("web server");
+        store.update(web, renamed);
+        assert_eq!(saved(&store).0, picked());
+        let copy = store.duplicate(web, "web 副本".into()).unwrap();
+        assert_eq!(store.host(copy).unwrap().history_file, picked());
+        // A host that is no longer SSH has no 历史命令.
+        let telnet = HostDraft::telnet("web", "10.0.0.1", 23, None);
+        store.update(web, telnet);
+        assert_eq!(saved(&store).0, None);
+        assert!(!store.set_host_history_file(web, picked()));
+
+        // Back to the one the app finds.
+        assert!(store.set_host_history_file(copy, None));
+        assert_eq!(store.host(copy).unwrap().history_file, None);
+
+        // A temporary host has it while it lasts: not written, not synced.
+        let quick = store.insert_temporary(draft("quick", None), None);
+        let edited = store.host(quick).unwrap().edited_ms;
+        assert!(store.set_host_history_file(quick, picked()));
+        let host = store.host(quick).unwrap();
+        assert_eq!(
+            (host.history_file.clone(), host.edited_ms),
+            (picked(), edited)
+        );
+    }
+
+    #[test]
+    fn allowing_old_algorithms_is_kept_and_each_jump_host_has_its_own() {
+        let mut store = HostData::load(HostDatabase::in_memory().unwrap()).unwrap();
+        let jump = store.insert(draft("jump", None));
+        let inner = store.insert(draft("inner", None).with_route(Route::Jump(vec![Some(jump)])));
+        let edited = store.host(jump).unwrap().edited_ms;
+        assert!(store.allow_legacy_algorithms(jump));
+        // Once.
+        assert!(!store.allow_legacy_algorithms(jump));
+        let host = store.host(jump).unwrap();
+        assert!(host.legacy_algorithms);
+        // An edit the user made, which syncs.
+        assert!(host.edited_ms > edited);
+        let saved = store.database.as_ref().unwrap().load().unwrap();
+        assert!(
+            saved
+                .hosts
+                .iter()
+                .find(|host| host.id == jump)
+                .unwrap()
+                .legacy_algorithms
+        );
+
+        // The jump host offers them on its leg, the host behind it not.
+        assert!(store.login(jump).unwrap().legacy_algorithms);
+        let login = store.login(inner).unwrap();
+        assert!(!login.legacy_algorithms);
+        let LoginRoute::Jump(hops) = &login.route else {
+            panic!("through the jump host");
+        };
+        let [JumpLogin::Host { login: hop, .. }] = &hops[..] else {
+            panic!("one jump host");
+        };
+        assert!(hop.legacy_algorithms);
+
+        // A temporary host has it while it lasts, and every temporary
+        // host at its address from then on, on this computer only.
+        let external = store.insert_external_unnotified(link("token", "10.0.0.9", 2222), None);
+        assert!(store.allow_legacy_algorithms(external));
+        assert!(store.login(external).unwrap().legacy_algorithms);
+        store.remove_temporary_unnotified(external);
+        let again = store.insert_external_unnotified(link("token-2", "10.0.0.9", 2222), None);
+        assert!(store.login(again).unwrap().legacy_algorithms);
+        let typed = store.insert_temporary_unnotified(draft("typed", None), None);
+        assert!(!store.login(typed).unwrap().legacy_algorithms);
+        let elsewhere = store.insert_external_unnotified(link("token", "10.0.0.9", 22), None);
+        assert!(!store.login(elsewhere).unwrap().legacy_algorithms);
+        let saved = store.database.as_ref().unwrap().load().unwrap();
+        assert_eq!(saved.legacy_servers, [("10.0.0.9".to_string(), 2222)]);
+        assert!(
+            saved
+                .hosts
+                .iter()
+                .all(|host| host.address.as_ref() != "10.0.0.9")
+        );
+        let reopened = HostData::load(store.database.take().unwrap()).unwrap();
+        let mut reopened = reopened;
+        let next = reopened.insert_external_unnotified(link("token", "10.0.0.9", 2222), None);
+        assert!(reopened.login(next).unwrap().legacy_algorithms);
+
+        let telnet = store.insert_unnotified(HostDraft::telnet("switch", "10.0.0.5", 23, None));
+        assert!(!store.allow_legacy_algorithms(telnet));
     }
 
     #[test]
@@ -3838,6 +4508,300 @@ mod tests {
         let outer = store.begin_capture();
         store.insert(draft("db", None));
         assert!(store.end_capture(outer).is_empty());
+    }
+
+    #[test]
+    fn one_time_codes_keep_a_secret_of_the_host_s_own() {
+        use crate::secrets::SecretStore as _;
+        use shellrs_ssh::TotpLogin;
+
+        let secrets = Arc::new(crate::secrets::InMemorySecretStore::default());
+        let mut store = HostData::empty().with_secrets(secrets.clone());
+        let coded = |name: &str| {
+            draft(name, None).with_totp(Some(TotpSettings {
+                prompt: Some("OTP verification code".into()),
+            }))
+        };
+        let web = store.insert(coded("web"));
+        let web_secret = store.host(web).unwrap().totp_secret();
+        secrets.set(&web_secret, "JBSWY3DPEHPK3PXP").unwrap();
+
+        // Its login fills them in, and so does its login as a jump host.
+        let expected = Some(Box::new(TotpLogin {
+            prompt: Some("OTP verification code".into()),
+            secret: web_secret.clone(),
+        }));
+        assert_eq!(store.login(web).unwrap().totp, expected);
+        let behind = store.insert(draft("behind", None).with_route(Route::Jump(vec![Some(web)])));
+        let LoginRoute::Jump(hops) = store.login(behind).unwrap().route else {
+            panic!("not through the jump host");
+        };
+        let [JumpLogin::Host { login, .. }] = hops.as_slice() else {
+            panic!("{hops:?}");
+        };
+        assert_eq!(login.totp, expected);
+        assert_eq!(store.login(behind).unwrap().totp, None);
+
+        // A copy fills in the same codes from a secret of its own.
+        let copy = store.duplicate(web, "web copy".into()).unwrap();
+        run_secret_jobs(&mut store);
+        let copy_secret = store.host(copy).unwrap().totp_secret();
+        assert_ne!(copy_secret, web_secret);
+        assert_eq!(
+            secrets
+                .get(&copy_secret)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("JBSWY3DPEHPK3PXP")
+        );
+
+        // Turning them off takes the secret along; other edits keep it.
+        let mut renamed = store.host(web).unwrap().draft();
+        renamed.name = "web 2".into();
+        store.update(web, renamed.clone());
+        run_secret_jobs(&mut store);
+        assert!(secrets.get(&web_secret).unwrap().is_some());
+        store.update(web, renamed.with_totp(None));
+        run_secret_jobs(&mut store);
+        assert!(secrets.get(&web_secret).unwrap().is_none());
+        assert_eq!(store.login(web).unwrap().totp, None);
+
+        // So does deleting the host, or its group.
+        store.remove(copy);
+        run_secret_jobs(&mut store);
+        assert!(secrets.get(&copy_secret).unwrap().is_none());
+        let group = store.insert_group(GroupDraft::new("ops", None));
+        let db = store.insert(HostDraft {
+            group: Some(group),
+            ..coded("db")
+        });
+        let db_secret = store.host(db).unwrap().totp_secret();
+        secrets.set(&db_secret, "JBSWY3DPEHPK3PXP").unwrap();
+        store.remove_group(group);
+        run_secret_jobs(&mut store);
+        assert!(secrets.get(&db_secret).unwrap().is_none());
+        let failures: Vec<HostEvent> = store
+            .take_events()
+            .into_iter()
+            .filter(|event| matches!(event, HostEvent::Failed(_)))
+            .collect();
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn hidden_login_rules_keep_secrets_of_the_host_s_own() {
+        use crate::secrets::SecretStore as _;
+
+        let secrets = Arc::new(crate::secrets::InMemorySecretStore::default());
+        let mut store = HostData::empty().with_secrets(secrets.clone());
+        let enable = LoginRule::new("Switch>", "enable", false);
+        let password = LoginRule::new("Password:", "", true);
+        let enabling = |name: &str| {
+            HostDraft::telnet(name, "10.0.0.5", 23, None)
+                .with_login_rules(vec![enable.clone(), password.clone()])
+        };
+        let switch = store.insert(enabling("switch"));
+        let secret = store.host(switch).unwrap().login_rule_secret(&password.id);
+        secrets.set(&secret, "hunter2").unwrap();
+        assert_eq!(
+            store.host(switch).unwrap().hidden_rule_secrets(),
+            std::slice::from_ref(&secret)
+        );
+
+        // The connection follows them, reading the hidden one there.
+        let HostConnection::Telnet(login) = store.connection(switch).unwrap() else {
+            panic!("not a Telnet connection");
+        };
+        assert_eq!(
+            login.rules,
+            [
+                TelnetRule {
+                    expect: "Switch>".into(),
+                    send: RuleSend::Text("enable".into()),
+                },
+                TelnetRule {
+                    expect: "Password:".into(),
+                    send: RuleSend::Secret(secret.clone()),
+                },
+            ]
+        );
+
+        // A copy sends the same from a secret of its own.
+        let copy = store.duplicate(switch, "switch copy".into()).unwrap();
+        run_secret_jobs(&mut store);
+        let copy_secret = store.host(copy).unwrap().login_rule_secret(&password.id);
+        assert_ne!(copy_secret, secret);
+        assert_eq!(
+            secrets
+                .get(&copy_secret)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("hunter2")
+        );
+
+        // A rule that no longer hides takes its secret along; other edits
+        // keep it.
+        let mut renamed = store.host(switch).unwrap().draft();
+        renamed.name = "switch 2".into();
+        store.update(switch, renamed.clone());
+        run_secret_jobs(&mut store);
+        assert!(secrets.get(&secret).unwrap().is_some());
+        let shown = LoginRule {
+            hidden: false,
+            send: "hunter2".into(),
+            ..password.clone()
+        };
+        store.update(
+            switch,
+            renamed.with_login_rules(vec![enable.clone(), shown]),
+        );
+        run_secret_jobs(&mut store);
+        assert!(secrets.get(&secret).unwrap().is_none());
+
+        // So does deleting the host, or its group.
+        store.remove(copy);
+        run_secret_jobs(&mut store);
+        assert!(secrets.get(&copy_secret).unwrap().is_none());
+        let group = store.insert_group(GroupDraft::new("ops", None));
+        let core = store.insert(HostDraft {
+            group: Some(group),
+            ..enabling("core")
+        });
+        let core_secret = store.host(core).unwrap().login_rule_secret(&password.id);
+        secrets.set(&core_secret, "hunter2").unwrap();
+        store.remove_group(group);
+        run_secret_jobs(&mut store);
+        assert!(secrets.get(&core_secret).unwrap().is_none());
+        let failures: Vec<HostEvent> = store
+            .take_events()
+            .into_iter()
+            .filter(|event| matches!(event, HostEvent::Failed(_)))
+            .collect();
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    /// 网络设备 / 受限 Shell: the host's connections open its shell alone,
+    /// as a bastion host's link does; only an SSH host can.
+    #[test]
+    fn a_host_opening_its_shell_alone_says_so_to_its_connections() {
+        let mut store = HostData::empty();
+        let switch = store.insert(draft("switch", None).with_shell_only(true));
+        let web = store.insert(draft("web", None));
+        assert!(store.login(switch).unwrap().shell_only);
+        assert!(!store.login(web).unwrap().shell_only);
+        let telnet = HostDraft::telnet("core", "10.0.0.5", 23, None)
+            .with_shell_only(true)
+            .validated()
+            .unwrap();
+        assert!(!telnet.shell_only);
+    }
+
+    #[test]
+    fn only_a_telnet_host_has_login_rules_and_the_form_s_are_tidied() {
+        let rule = LoginRule::new("  Switch>  ", "enable", false);
+        let hidden = LoginRule {
+            send: "hunter2".into(),
+            ..LoginRule::new("Password:", "", true)
+        };
+        let blank = LoginRule::new("  ", "", false);
+        let twin = LoginRule {
+            id: rule.id.clone(),
+            ..LoginRule::new("#", "screen-length 0 temporary", false)
+        };
+        let unnamed = LoginRule {
+            id: "not an id".into(),
+            ..LoginRule::new("Press RETURN", "", false)
+        };
+        let rules = vec![rule.clone(), hidden, blank, twin, unnamed];
+        let telnet = HostDraft::telnet("switch", "10.0.0.5", 23, None)
+            .with_login_rules(rules.clone())
+            .validated()
+            .unwrap();
+        let tidy = &telnet.login_rules;
+        // The blank row goes; an Enter alone once a text shows stays.
+        assert_eq!(tidy.len(), 4, "{tidy:?}");
+        assert_eq!(
+            (tidy[0].id.as_ref(), tidy[0].expect.as_ref()),
+            (rule.id.as_ref(), "Switch>")
+        );
+        assert!(tidy[1].hidden && tidy[1].send.is_empty());
+        assert_ne!(tidy[2].id, rule.id);
+        assert_eq!(
+            (tidy[3].expect.as_ref(), tidy[3].send.as_ref()),
+            ("Press RETURN", "")
+        );
+        assert!(tidy.iter().all(|rule| shellrs_sync::is_rule_id(&rule.id)));
+        let ids: std::collections::HashSet<_> = tidy.iter().map(|rule| &rule.id).collect();
+        assert_eq!(ids.len(), 4);
+
+        let ssh = draft("web", None)
+            .with_login_rules(rules.clone())
+            .validated()
+            .unwrap();
+        assert_eq!(ssh.login_rules, []);
+        let serial = HostDraft::serial("console", "/dev/ttyUSB0", SerialSettings::default(), None)
+            .with_login_rules(rules)
+            .with_backspace(Backspace::ControlH)
+            .validated()
+            .unwrap();
+        assert_eq!(serial.login_rules, []);
+        assert_eq!(serial.backspace, Backspace::ControlH);
+    }
+
+    #[test]
+    fn every_host_keeps_its_charset() {
+        for host in [
+            draft("web", None),
+            HostDraft::telnet("switch", "10.0.0.5", 23, None),
+            HostDraft::serial("console", "/dev/ttyUSB0", SerialSettings::default(), None),
+        ] {
+            assert_eq!(host.clone().validated().unwrap().charset, Charset::Utf8);
+            let gbk = host.with_charset(Charset::Gbk).validated().unwrap();
+            assert_eq!(gbk.charset, Charset::Gbk);
+        }
+    }
+
+    #[test]
+    fn every_host_keeps_its_send_delays_within_their_limits() {
+        let over = SendDelay::new(20_000, 5_000);
+        let limits = SendDelay::new(SendDelay::MAX_LINE_MS, SendDelay::MAX_CHARACTER_MS);
+        for host in [
+            draft("web", None),
+            HostDraft::telnet("switch", "10.0.0.5", 23, None),
+            HostDraft::serial("console", "/dev/ttyUSB0", SerialSettings::default(), None),
+        ] {
+            let kept = host.clone().with_send_delay(SendDelay::new(200, 10));
+            assert_eq!(
+                kept.validated().unwrap().send_delay,
+                SendDelay::new(200, 10)
+            );
+            let clamped = host.with_send_delay(over).validated().unwrap();
+            assert_eq!(clamped.send_delay, limits);
+        }
+    }
+
+    #[test]
+    fn only_an_ssh_host_fills_in_one_time_codes() {
+        let totp = Some(TotpSettings {
+            prompt: Some("  ".into()),
+        });
+        let ssh = draft("web", None)
+            .with_totp(totp.clone())
+            .validated()
+            .unwrap();
+        assert_eq!(ssh.totp, Some(TotpSettings { prompt: None }));
+        let telnet = HostDraft::telnet("switch", "10.0.0.5", 23, None)
+            .with_totp(totp.clone())
+            .validated()
+            .unwrap();
+        assert_eq!(telnet.totp, None);
+        let serial = HostDraft::serial("console", "/dev/ttyUSB0", SerialSettings::default(), None)
+            .with_totp(totp)
+            .validated()
+            .unwrap();
+        assert_eq!(serial.totp, None);
     }
 
     #[test]

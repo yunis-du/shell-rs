@@ -103,9 +103,47 @@ impl QueueState {
     }
 }
 
+/// Where the queue stands as a whole, shown on the SFTP tab and in the
+/// queue's header so that a transfer's progress and end show without the
+/// tab in front or the list scrolled (issue #133).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferIndicator {
+    /// A batch is running (scanning, transferring, waiting on a question,
+    /// reconnecting), or batches wait their turn and will start by
+    /// themselves.
+    Transferring,
+    /// Nothing moves until the user acts: the head stopped, or batches wait
+    /// for the connection to come back.
+    Stopped,
+    /// The last run has ended, with items that failed.
+    PartlyFailed,
+    /// The last run has ended, every item done or skipped.
+    Completed,
+}
+
+impl TransferIndicator {
+    pub fn label(self) -> gpui_kit::SharedString {
+        match self {
+            TransferIndicator::Transferring => t!("explorer.transfer_indicator.transferring"),
+            TransferIndicator::Stopped => t!("explorer.transfer_indicator.stopped"),
+            TransferIndicator::PartlyFailed => t!("explorer.transfer_indicator.partly_failed"),
+            TransferIndicator::Completed => t!("explorer.transfer_indicator.completed"),
+        }
+    }
+
+    /// How a run ended, rather than where one stands.
+    fn is_result(self) -> bool {
+        matches!(
+            self,
+            TransferIndicator::PartlyFailed | TransferIndicator::Completed
+        )
+    }
+}
+
 pub struct QueueEntry {
     id: QueueId,
     job: TransferJob,
+    run: u64,
     started: bool,
     removed: Option<Removal>,
     progress: Option<TransferProgress>,
@@ -168,6 +206,31 @@ impl QueueEntry {
             },
         }
     }
+
+    /// The status as the right sidebar's narrow queue shows it: a word
+    /// short enough to sit beside the batch's name, and what more there is
+    /// to say on a line of its own, such as why it reconnects or could not
+    /// start.
+    pub fn status_parts(&self) -> (String, Option<String>) {
+        let progress = self.progress.as_ref();
+        match (self.state(), &self.removed) {
+            (QueueState::Active, _)
+                if progress.map(TransferProgress::phase) == Some(TransferPhase::Reconnecting) =>
+            {
+                (
+                    t!("explorer.queue.status.reconnecting").into(),
+                    progress
+                        .and_then(TransferProgress::note)
+                        .map(crate::sftp::describe_reason_link),
+                )
+            }
+            (QueueState::Removed, Some(Removal::NotStarted(reason))) => (
+                t!("explorer.queue.status.not_started_short").into(),
+                Some(reason.clone()),
+            ),
+            _ => (self.status(), None),
+        }
+    }
 }
 
 /// `0.294` as `29%`.
@@ -181,15 +244,25 @@ pub struct TransferQueue {
     next_id: u64,
     selected: Option<QueueId>,
     expanded: HashSet<QueueId>,
+    /// The latest run: the batches added since the queue last had nothing
+    /// left to do. Once it ends, the indicators show how it went.
+    run: u64,
+    /// The latest run that ended while the user was in the tab, or before
+    /// they came back to it: the tab no longer shows how it went.
+    seen_run: u64,
 }
 
 impl TransferQueue {
     pub fn push(&mut self, job: TransferJob) -> QueueId {
+        if self.unfinished_count() == 0 {
+            self.run += 1;
+        }
         self.next_id += 1;
         let id = QueueId(self.next_id);
         self.entries.push(QueueEntry {
             id,
             job,
+            run: self.run,
             started: false,
             removed: None,
             progress: None,
@@ -312,6 +385,56 @@ impl TransferQueue {
             .count()
     }
 
+    /// Where the queue stands, for its header. `connected`: whether batches
+    /// waiting their turn can start, which without the connection they do
+    /// not until the user reconnects. Once everything has ended, how the
+    /// latest run went: an earlier run's failures no longer count.
+    pub fn indicator(&self, connected: bool) -> Option<TransferIndicator> {
+        match self.head().map(QueueEntry::state) {
+            Some(QueueState::Stopped) => return Some(TransferIndicator::Stopped),
+            Some(_) => return Some(TransferIndicator::Transferring),
+            None if self.unfinished_count() > 0 => {
+                return Some(if connected {
+                    TransferIndicator::Transferring
+                } else {
+                    TransferIndicator::Stopped
+                });
+            }
+            None => {}
+        }
+        let mut result = None;
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.run == self.run && entry.state() == QueueState::Done)
+        {
+            if entry
+                .progress()
+                .is_some_and(|progress| progress.failed() > 0)
+            {
+                return Some(TransferIndicator::PartlyFailed);
+            }
+            result = Some(TransferIndicator::Completed);
+        }
+        result
+    }
+
+    /// The same for the tab, where how a run went shows only until the user
+    /// has seen it ([`TransferQueue::mark_seen`]); the header keeps it.
+    pub fn tab_indicator(&self, connected: bool) -> Option<TransferIndicator> {
+        self.indicator(connected)
+            .filter(|indicator| !indicator.is_result() || self.seen_run != self.run)
+    }
+
+    /// The user is in the tab: a run that has ended leaves the tab's
+    /// indicator. One still going has nothing to show yet, so it stays
+    /// unseen and its result shows once it ends.
+    pub fn mark_seen(&mut self) {
+        if self.unfinished_count() == 0 {
+            self.seen_run = self.run;
+        }
+    }
+
     /// Which way the batch at the head goes, or the next one, for questions
     /// and the close confirmation.
     pub fn direction(&self) -> Option<TransferDirection> {
@@ -347,6 +470,7 @@ impl TransferQueue {
 mod tests {
     use std::path::PathBuf;
 
+    use super::TransferIndicator::{Completed, PartlyFailed, Stopped, Transferring};
     use super::{QueueId, QueueState, Removal, TransferJob, TransferQueue};
     use crate::sftp::{TransferDetail, TransferPhase, TransferProgress};
 
@@ -485,5 +609,87 @@ mod tests {
             target: "/local".into(),
         };
         assert_eq!(root.source_label(), "/");
+    }
+
+    fn fail(queue: &mut TransferQueue, path: &str) {
+        queue.on_progress(
+            TransferProgress::new(TransferPhase::Completed).with_details(vec![
+                TransferDetail::failed(path, anyhow::anyhow!("denied")),
+            ]),
+        );
+    }
+
+    #[test]
+    fn the_indicator_follows_the_head_and_then_shows_how_the_run_went() {
+        let mut queue = TransferQueue::default();
+        assert_eq!(queue.indicator(true), None);
+
+        queue.push(upload("a"));
+        queue.push(upload("b"));
+        queue.start_next();
+        assert_eq!(queue.indicator(true), Some(Transferring));
+        report(&mut queue, TransferPhase::Stopped);
+        assert_eq!(queue.indicator(true), Some(Stopped));
+        report(&mut queue, TransferPhase::Transferring);
+        report(&mut queue, TransferPhase::Completed);
+        // Between two batches the next one only waits its turn.
+        assert_eq!(queue.indicator(true), Some(Transferring));
+        // Without the connection it waits for the user to reconnect.
+        assert_eq!(queue.indicator(false), Some(Stopped));
+
+        queue.start_next();
+        fail(&mut queue, "/srv/b");
+        // One failed batch is enough, whichever ended last.
+        assert_eq!(queue.indicator(true), Some(PartlyFailed));
+
+        queue.clear_finished();
+        assert_eq!(queue.indicator(true), None);
+
+        // A run whose batches were all discarded or taken off has no result.
+        queue.push(upload("c"));
+        queue.start_next();
+        report(&mut queue, TransferPhase::Stopped);
+        queue.abandon_head(Removal::Discarded);
+        assert_eq!(queue.indicator(true), None);
+    }
+
+    #[test]
+    fn a_new_run_drops_the_last_ones_failures() {
+        let mut queue = TransferQueue::default();
+        queue.push(upload("a"));
+        queue.start_next();
+        fail(&mut queue, "/srv/a");
+        assert_eq!(queue.indicator(true), Some(PartlyFailed));
+
+        // Added after everything ended: a run of its own.
+        queue.push(upload("b"));
+        queue.start_next();
+        assert_eq!(queue.indicator(true), Some(Transferring));
+        report(&mut queue, TransferPhase::Completed);
+        assert_eq!(queue.indicator(true), Some(Completed));
+    }
+
+    #[test]
+    fn the_tab_shows_how_a_run_went_until_it_is_seen() {
+        let mut queue = TransferQueue::default();
+        queue.push(upload("a"));
+        queue.start_next();
+        // Seen while it runs: the run has no result yet, so it stays unseen.
+        queue.mark_seen();
+        assert_eq!(queue.tab_indicator(true), Some(Transferring));
+        report(&mut queue, TransferPhase::Completed);
+        assert_eq!(queue.tab_indicator(true), Some(Completed));
+
+        queue.mark_seen();
+        assert_eq!(queue.tab_indicator(true), None);
+        // The header keeps it until cleared or the next run.
+        assert_eq!(queue.indicator(true), Some(Completed));
+
+        // The next run shows on the tab again.
+        queue.push(upload("b"));
+        assert_eq!(queue.tab_indicator(true), Some(Transferring));
+        queue.start_next();
+        fail(&mut queue, "/srv/b");
+        assert_eq!(queue.tab_indicator(true), Some(PartlyFailed));
     }
 }

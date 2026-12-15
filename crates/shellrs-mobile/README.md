@@ -1,9 +1,11 @@
 # shellrs-mobile
 
 The core of the ShellRS iOS and Android apps: the desktop app's own
-connection and SFTP code (`crates/shellrs-ssh`) and its saved hosts and sync
-(`crates/shellrs-hosts`) behind one interface, which Swift and Kotlin
-bindings are generated from with [UniFFI](https://mozilla.github.io/uniffi-rs/).
+connection and SFTP code (`crates/shellrs-ssh`), its saved hosts and sync
+(`crates/shellrs-hosts`), AI 助手 (`crates/shellrs-assistant`) and the
+reading of a host's load (`crates/shellrs-monitor`) behind one interface,
+which Swift and Kotlin bindings are generated from with
+[UniFFI](https://mozilla.github.io/uniffi-rs/).
 This interface is the one the apps rely on and is kept stable; the cores
 under it change as the desktop needs. MIT licensed.
 
@@ -34,16 +36,17 @@ in its own language.
   They need `net.java.dev.jna:jna:5.x@aar` and
   `org.jetbrains.kotlinx:kotlinx-coroutines-core`. `ANDROID_PLATFORM` sets
   the oldest Android, API level 24 unless set.
-- **Android, sync over HTTPS.** WebDAV servers and S3 buckets have their
-  certificates checked by Android's own `TrustManager`, the one OkHttp
-  uses: native code reaches it only through the JVM. Call
-  `Tls.setUp(applicationContext)` once before the core syncs, and add the
+- **Android, HTTPS.** WebDAV servers, S3 buckets and AI 助手's model
+  services have their certificates checked by Android's own
+  `TrustManager`, the one OkHttp uses: native code reaches it only through
+  the JVM. Call `Tls.setUp(applicationContext)` once before the core syncs
+  or talks to a model service, and add the
   verifier's Kotlin part, `org.rustls:rustls-platform-verifier`, at the
   version `Cargo.lock` has for `rustls-platform-verifier-android`, with its
   Proguard rule, as
   [its README](https://github.com/rustls/rustls-platform-verifier#android)
-  says. Without them, every sync to an `https` address fails; `http`
-  addresses and folders need neither.
+  says. Without them, every sync to an `https` address and every model
+  service on one fails; `http` addresses and folders need neither.
 
 `cargo test -p shellrs-mobile` runs its tests against an SSH server in the
 test process, a keychain in memory and a sync folder on disk (`cargo test`
@@ -116,7 +119,10 @@ Task {
 `core.store()` holds the hosts, groups and credentials, the same as the
 desktop's and synced with it. Serial hosts stay on the computer they were
 made on and never show here; Telnet hosts do, but connect only on the
-desktop for now (`connectHost` fails with `notSsh`).
+desktop for now (`connectHost` fails with `notSsh`). So do hosts whose route
+is a proxy command (`HostRoute.proxyCommand`, OpenSSH's `ProxyCommand`): a
+phone runs no other programs, so connecting fails with the route failure
+`proxyCommandUnsupported`; editing such a host keeps its command.
 
 - **Memory first.** Reads are quick and never fail. Each change is in the
   store at once and written to the database there and then; what could not
@@ -141,6 +147,16 @@ desktop for now (`connectHost` fails with `notSsh`).
 - **Connections not saved** (`core.connect` with a `Login`) read their
   password as `SecretRef.temporary(host:)`, which
   `core.setTemporaryPassword` keeps in memory, never in the keychain.
+- **Trying a form.** `core.testHost(editing:draft:password:)` logs in with
+  what a host form holds, as the desktop's 测试连接 does: the draft is
+  checked as saving it would be, the password typed is kept in memory for
+  that connection only (`nil` asks), and nothing of the host is saved. A
+  credential, a proxy and the edited host's one-time codes log in with what
+  is saved for them.
+- **Looking at a host.** `core.watchHost(id:)` connects as `connectHost`
+  does, for what the app reads on its own (`exec`) rather than a terminal
+  the user opened: the host does not go to the front of the recent ones,
+  and its mark is not asked again.
 
 ## Sync
 
@@ -153,6 +169,16 @@ with `checkWebdavLogin`, `checkS3Login` and `checkNewSyncPassword`.
   then `create` with a new sync password, or `join` with its password
   (`fresh` the first time). Then `syncNow`. `changeLogin`,
   `changePassword`, `removeDevice` and `turnOff` are the settings page's.
+- **Setup code.** A device in sync through a server or a bucket shows
+  `setupCode()` as text and as a QR code: the place and its login, sealed
+  with the sync password (the desktop shows the same). Another device scans
+  or pastes it and calls `joinWithSetupCode` with the sync password, typing
+  nothing else. `isSyncSetupCode` tells a code from whatever else the camera
+  reads; `checkSyncSetupCode` says what is wrong with one (`badSetupCode`,
+  `setupCodeTooNew`) before the password is asked for. A wrong password and
+  a code made before the password changed are both
+  `setupCodeWrongPassword`. The code is as good as the login to whoever
+  knows the sync password: show it, do not log it.
 - **When to sync is the app's**: when it starts, when it comes to the
   foreground (at most once a minute), a few seconds after the user stops
   editing, and before it goes to the background if `status().hasChanges`.
@@ -164,6 +190,103 @@ with `checkWebdavLogin`, `checkS3Login` and `checkNewSyncPassword`.
   automatic rounds until they have; each case says what settles it.
 - Passwords, passphrases and keys sync with everything else, encrypted
   with the sync password: as on the desktop, there is no switch.
+
+## AI 助手
+
+The desktop's AI assistant, on a connection of the app's: the core
+(`crates/shellrs-assistant`) runs the conversation, the app shows it and
+answers what the model calls for.
+
+- **Model services** are in the store with the hosts, and sync with them:
+  `aiProviders`, `saveAiProvider` (with the API key, which goes to the
+  keychain as `ai_key:<public id>`; waits for it), `deleteAiProvider`. Each
+  speaks one of three APIs (`anthropic`, `openAi`, `openAiResponses`) and
+  offers one or more models, the user's own names: no service has default
+  ones. `aiEndpoint` says where the requests of an address go, for the
+  form to show under it; `Core.aiProviderModels` reads the models a service
+  lists (刷新模型) and `Core.checkAiProvider` asks it one short question
+  (测试连接), each with the key typed or the one saved.
+- **A conversation**: `Core.startAssistant(start, connection)` reads the
+  key and gives an `AssistantSession`; `start.model` picks one of the
+  service's models, its first when none. `send` asks, with what is known of
+  the host; `nextEvent` gives what happens: the text as it streams, the
+  messages, the calls, the usage, how the turn ended. Conversations are
+  saved in `assistant.db` in the data folder and never sync;
+  `assistantConversations`, `assistantMessages` and the deletes list and
+  remove them. To show a saved conversation before going on with it,
+  `assistantConversation` says which service and model it used last and
+  the approval it was given, and `assistantUsage` what its requests took.
+  A session is attached to one connection and one model: to change either,
+  `end` it and start another on the same conversation. `end` stops it at
+  once (a turn going on is not saved) and `nextEvent` then returns nil.
+- **Presets** (预设) are the services a form fills in, as the desktop's
+  dialog offers them: `aiPresets`, `aiPresetService` (the API type and
+  address), `aiPresetOf` (the preset an address is). For the services that
+  list a great many models, `aiCommonModels` picks what 刷新模型 adds:
+  each common family's newest generation. The app names them.
+- **The model's calls** come as `toolCall` events, with whether to ask the
+  user first (`needsApproval`, from the `approval` the conversation
+  has) and whether the call is marked dangerous. A `readTerminal` call is
+  answered by the app with the screen's text (`answerTerminal`); a
+  command or a file is run on the connection by `runCall`, beside the
+  shell, after the user agreed when asked; `deny` turns it down and
+  `answerInserted` says the app put the command into the terminal for the
+  user to run instead. `stop` stops the turn and its commands. With
+  `remember`, `runCall` has the calls of the same kind not asked about
+  again in the conversation: `assistantCommandKinds` says which programs
+  those are, for the button to name them.
+- What the model service said when it failed is in `failed`; the core
+  words nothing, as everywhere else.
+
+## 状态
+
+How busy a host is, read as the desktop's 系统监控 reads it: the monitor
+core (`crates/shellrs-monitor`) says what to ask the host and what the
+answers say, the app runs the command and shows them. Linux hosts only;
+any other says what it is.
+
+- **A `StatusReader` per host.** Every few seconds, `request(nowMs)` gives
+  the command to run and the parts it asks for; run the command with
+  `Connection.exec` and hand what it printed to `read(parts, output,
+  nowMs)`, then show `status()`. Times are the app's, in milliseconds since
+  any moment it chose, the same for every call: the time since 1970 will
+  do; a history point's `atMs` is the `nowMs` it was read at. `read`
+  parses some hundreds of KB with the processes: call it off the main
+  thread.
+- **What a reading asks for** is the reader's: the system once per
+  connection, the disks every 30 seconds, and with `setDetails(true)` (a
+  page shows them) TCP, the processes and, every 30 seconds, systemd's
+  failed units. On a new connection call `reset()`: everything is read
+  again and the rates and the history start over, while what was read
+  stays in `status()` until then.
+- **What `status()` says**: the system, the last snapshot (load, CPU,
+  memory, network, disk I/O, TCP, the processes busiest first), the disks,
+  the failed units and the connection's last three minutes for the charts.
+  Rates need two readings: the first of a connection, or one more than 15
+  seconds after the last, has none. `mainInterface` is the interface to
+  show, and `moreProcesses` says the host had more processes than
+  `statusProcessLimit()`. `loadLevel` says what colour a share takes (70%
+  and 90%), the same as the desktop's.
+- `read` returns `unsupported` with `uname -s` for a host that is not
+  Linux: stop reading it.
+
+## Updates outside the app stores
+
+The Android app installed from somewhere other than Google Play updates
+itself from `dl.shellrs.com`, as the desktop does. `androidUpdateManifestUrl`
+is where the channel's manifest is; the app downloads it and hands the bytes
+to `checkAndroidUpdate` with its own version and the device's rollout draw
+(a number in `0..1` drawn once and kept). The manifest is the desktop's
+signed envelope, signed with the upstream Android publisher's keys, its trusted comment
+`shellrs-android-manifest <channel> <version>`: nothing in it is believed
+before the signature checks out, and a desktop manifest is never taken for
+the app's. The result is `upToDate`, `update` with the package's addresses,
+size and SHA-256, or `manual` for a version this copy cannot install itself
+(the person goes to the website). The app downloads and checks the package,
+and Android installs it only over an app signed by the same key.
+`extraKeys` is for a debug build trying updates against a server of its own;
+a release build passes none. An app from a store updates through the store
+and calls none of this.
 
 ## Threads
 

@@ -1,35 +1,48 @@
-use super::describe::{describe_channel_error, describe_error, describe_login_error};
+use super::describe::{
+    describe_channel_error, describe_error, describe_login_error, describe_lost,
+};
 use super::{
     ChannelError, ConnectError, HostOsProbe, LATENCY_INTERVAL, ProbeOutcome, PtySize,
-    SshConnectionConfig, SshConnector, SshHandle, SshPrompts, open_probe, open_sftp_channel,
-    open_shell, resize_pty, round_trip, run_exec, run_terminal_worker, write_shell,
+    SshConnectionConfig, SshConnector, SshHandle, SshPrompts, hang_up,
+    host_needs_legacy_algorithms, open_exec, open_probe, open_sftp_channel, open_shell, resize_pty,
+    round_trip, run_exec, run_terminal_worker, why_lost, write_shell,
 };
 use crate::{
-    connection::Latency,
+    connection::{Latency, RememberedSecrets},
     host::{HostLogin, HostOs},
     i18n::t,
     terminal::{
-        ExecRequest, RemoteTerminalTransportProvider, SftpChannel, SftpChannelRequest,
-        SharedTerminalTransportFactory, TerminalSize, TerminalTransport, TerminalTransportCommand,
-        TerminalTransportEvent, TerminalTransportFactory,
+        BackgroundCommand, ExecChannelRequest, ExecRequest, RemoteTerminalTransportProvider,
+        SftpChannel, SftpChannelRequest, SharedTerminalTransportFactory, TerminalSize,
+        TerminalTransport, TerminalTransportCommand, TerminalTransportEvent,
+        TerminalTransportFactory,
     },
 };
 use anyhow::{Result, anyhow, bail};
 use async_channel::Sender;
-use russh::ChannelMsg;
+use russh::{Channel, ChannelMsg, client};
 use std::{
     collections::VecDeque,
     future::Future,
     pin::Pin,
     sync::{Arc, mpsc},
+    task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{mpsc as tokio_mpsc, watch};
 use tokio::time::MissedTickBehavior;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// What the server is told when ShellRS ends a terminal's connection; it
+/// shows in the server's log.
+const GOODBYE: &str = "ShellRS closed the terminal";
 /// How long a command run beside the shell may take. Generous: a slow disk
 /// can hold `df` up for seconds.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the host-operating-system probe's channel may take to open: a
+/// host that has not answered by then is not asked.
+const PROBE_PATIENCE: Duration = Duration::from_secs(10);
 /// The most output kept from a command run beside the shell; the rest is
 /// dropped.
 const EXEC_OUTPUT_LIMIT: usize = 1 << 20;
@@ -44,10 +57,14 @@ impl SshTerminalTransportProvider {
     }
 }
 impl RemoteTerminalTransportProvider for SshTerminalTransportProvider {
-    fn factory_for(&self, login: &HostLogin) -> SharedTerminalTransportFactory {
+    fn factory_for(
+        &self,
+        login: &HostLogin,
+        remembered: &RememberedSecrets,
+    ) -> SharedTerminalTransportFactory {
         Arc::new(SshTerminalTransport {
             config: SshConnectionConfig::from(login),
-            connector: self.connector.clone(),
+            connector: self.connector.remembering(remembered),
         })
     }
 }
@@ -88,11 +105,19 @@ impl SshTerminalTransport {
         events: Sender<TerminalTransportEvent>,
     ) -> Result<()> {
         // Said in the terminal: down to the cause, which says what to fix.
-        let (handle, fingerprint) = self
-            .connector
-            .connect(&self.config, broker.clone())
-            .await
-            .map_err(|error| anyhow!(describe_login_error(&error)))?;
+        let (handle, fingerprint) = match self.connector.connect(&self.config, broker.clone()).await
+        {
+            Ok(connected) => connected,
+            Err(error) => {
+                // The fix is a click away.
+                if host_needs_legacy_algorithms(&error) {
+                    let _ = events
+                        .send(TerminalTransportEvent::NeedsLegacyAlgorithms)
+                        .await;
+                }
+                bail!(describe_login_error(&error));
+            }
+        };
         let mut shutdown = broker.shutdown_receiver();
         let mut channel = tokio::select! {
             result = open_shell(&handle, "xterm-256color", pty_size(initial_size)) => {
@@ -105,20 +130,32 @@ impl SshTerminalTransport {
             .await
             .map_err(|_| anyhow!(t!("ssh.terminal.tab_closed")))?;
 
-        // Ask what the host is running on a channel of its own, then let the
-        // loop below collect the answer alongside the shell's output. Opening
-        // it after `Started` keeps the terminal from waiting on a round trip,
-        // and a host that refuses or ignores the probe simply keeps whatever
-        // mark the host already had.
-        // Not through a bastion host that opened a link: another channel
-        // ends its session (see `HostLogin::shell_only`).
+        // Ask what the host is running on a channel of its own, opened and
+        // read by the loop below alongside the shell's output: a host that
+        // never answers a second channel (an H3C switch out of lines, issue
+        // #102) must not keep the shell from showing. A host that refuses or
+        // ignores the probe simply keeps whatever mark the host already had.
+        // Not on a terminal that carries only its shell: another channel
+        // ends a bastion host's session, and a network device's may hang
+        // (see `HostLogin::shell_only`).
         let shell_only = self.config.shell_only();
         let mut probe = HostOsProbe::new();
-        let mut probe_channel = if shell_only {
+        type Opening<'a> = Pin<Box<dyn Future<Output = Option<Channel<client::Msg>>> + Send + 'a>>;
+        let connection = &handle;
+        let open = move |command| -> Opening<'_> {
+            Box::pin(async move {
+                tokio::time::timeout(PROBE_PATIENCE, open_probe(connection, command))
+                    .await
+                    .ok()
+                    .flatten()
+            })
+        };
+        let mut probe_opening = if shell_only {
             None
         } else {
-            open_probe(&handle, probe.command()).await
+            Some(open(probe.command()))
         };
+        let mut probe_channel: Option<Channel<client::Msg>> = None;
 
         // Round trips are measured with `keepalive@openssh.com`, which every
         // server answers (a refusal is an answer too), so this is the SSH-level
@@ -139,35 +176,34 @@ impl SshTerminalTransport {
         type Side<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
         let mut side_queue: VecDeque<Side<'_>> = VecDeque::new();
         let mut side: Option<Side<'_>> = None;
+        // Each SFTP channel opened here holds one of these for as long as
+        // its stream is there: what keeps the connection after the shell
+        // (see `outlive_shell`).
+        let (leases, _) = watch::channel(());
 
-        let mut exit_code = 0;
+        // The exit status may come after the EOF, so the channel is read
+        // until it closes, as a command beside the shell is.
+        let mut exit_code = None;
         let mut exit_signal = None;
-        loop {
+        let ending = loop {
             if side.is_none() {
                 side = side_queue.pop_front();
             }
             tokio::select! {
                 command = io_rx.recv() => match command {
                     Some(TerminalTransportCommand::Write(bytes) | TerminalTransportCommand::WriteData(bytes)) => {
-                        write_shell(&channel, bytes).await.map_err(|error| anyhow!(describe_error(&error)))?;
+                        // Only a channel whose connection is gone fails:
+                        // that connection says why.
+                        if write_shell(&channel, bytes).await.is_err() {
+                            break Ending::Lost;
+                        }
                     }
                     Some(TerminalTransportCommand::Resize(size)) => {
-                        resize_pty(&channel, pty_size(size))
-                            .await
-                            .map_err(|error| anyhow!(describe_error(&error)))?;
+                        if resize_pty(&channel, pty_size(size)).await.is_err() {
+                            break Ending::Lost;
+                        }
                     }
-                    Some(TerminalTransportCommand::Shutdown) | None => {
-                        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
-                            let _ = channel.eof().await;
-                            let _ = channel.close().await;
-                            let _ = handle.disconnect(
-                                russh::Disconnect::ByApplication,
-                                "ShellRS closed the terminal",
-                                "zh-CN",
-                            ).await;
-                        }).await;
-                        return Ok(());
-                    }
+                    Some(TerminalTransportCommand::Shutdown) | None => break Ending::Closed,
                     Some(TerminalTransportCommand::Exec(request)) if shell_only => {
                         // The answer for a terminal that carries nothing
                         // beside the shell.
@@ -180,13 +216,30 @@ impl SshTerminalTransport {
                         let _ = request.reply.send(Err(describe_channel_error(&ChannelError::ShellOnlySftp)));
                     }
                     Some(TerminalTransportCommand::OpenSftp(request)) => {
-                        side_queue.push_back(Box::pin(answer_sftp(&handle, fingerprint.clone(), request)));
+                        side_queue.push_back(Box::pin(answer_sftp(
+                            &handle,
+                            fingerprint.clone(),
+                            leases.subscribe(),
+                            request,
+                        )));
+                    }
+                    Some(TerminalTransportCommand::OpenExec(request)) if shell_only => {
+                        let _ = request.reply.send(Err(describe_channel_error(&ChannelError::ShellOnly)));
+                    }
+                    Some(TerminalTransportCommand::OpenExec(request)) => {
+                        side_queue.push_back(Box::pin(answer_open_exec(&handle, request)));
                     }
                     Some(TerminalTransportCommand::PromptReply { .. })
                     | Some(TerminalTransportCommand::SendBreak) => {}
                 },
                 () = async { side.as_mut().expect("guarded").await }, if side.is_some() => {
                     side = None;
+                },
+                opened = async { probe_opening.as_mut().expect("guarded").await },
+                    if probe_opening.is_some() =>
+                {
+                    probe_opening = None;
+                    probe_channel = opened;
                 },
                 // Only armed while a probe channel is open, so a host that
                 // never answers costs one idle channel and nothing else.
@@ -208,7 +261,7 @@ impl SshTerminalTransport {
                                     }
                                 }
                                 ProbeOutcome::AskWindows => {
-                                    probe_channel = open_probe(&handle, probe.command()).await;
+                                    probe_opening = Some(open(probe.command()));
                                 }
                                 ProbeOutcome::GaveUp => {}
                             }
@@ -225,27 +278,69 @@ impl SshTerminalTransport {
                 },
                 message = channel.wait() => match message {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        // The view is gone: as good as closed.
                         if events.send(TerminalTransportEvent::Output(data.to_vec())).await.is_err() {
-                            break;
+                            break Ending::Closed;
                         }
                     }
-                    Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = exit_status,
+                    Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
                     Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
                         exit_signal = Some(format!("{signal_name:?}"));
                     }
-                    Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                    Some(ChannelMsg::Close) => break Ending::Exited,
+                    // The connection ended under the channel: once the shell
+                    // said it exited, that is how it ended; else the
+                    // connection was lost (issue #140), not a shell that
+                    // exited with 0.
+                    None if exit_code.is_some() || exit_signal.is_some() => break Ending::Exited,
+                    None => break Ending::Lost,
                     _ => {}
                 }
             }
+        };
+
+        // What borrowed the connection goes before it is let go of.
+        drop((ping, side, side_queue, probe_opening, probe_channel));
+        match ending {
+            Ending::Closed => {
+                // The channel first, as OpenSSH closes it, then the
+                // connection.
+                let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
+                    let _ = channel.eof().await;
+                    let _ = channel.close().await;
+                    hang_up(handle, GOODBYE).await;
+                })
+                .await;
+            }
+            Ending::Exited => {
+                let _ = events
+                    .send(TerminalTransportEvent::Exited {
+                        code: exit_code.unwrap_or(0),
+                        signal: exit_signal,
+                    })
+                    .await;
+                outlive_shell(&leases, &mut io_rx).await;
+                hang_up(handle, GOODBYE).await;
+            }
+            Ending::Lost => {
+                let cause = why_lost(handle).await;
+                let _ = events
+                    .send(TerminalTransportEvent::Lost(describe_lost(cause.as_ref())))
+                    .await;
+            }
         }
-        let _ = events
-            .send(TerminalTransportEvent::Exited {
-                code: exit_code,
-                signal: exit_signal,
-            })
-            .await;
         Ok(())
     }
+}
+
+/// How a terminal's shell came to an end.
+enum Ending {
+    /// The tab closed it, or went away.
+    Closed,
+    /// The server closed the shell's channel: the shell exited.
+    Exited,
+    /// The connection went away under the shell.
+    Lost,
 }
 
 fn pty_size(size: TerminalSize) -> PtySize {
@@ -273,25 +368,119 @@ async fn answer_exec(handle: &SshHandle, request: ExecRequest) {
     let ExecRequest { command, reply } = request;
     let result = run_exec(handle, &command, EXEC_OUTPUT_LIMIT, EXEC_TIMEOUT)
         .await
-        .map(|output| String::from_utf8_lossy(&output).into_owned())
         .map_err(|error| describe_error(&error));
     // The asker may have stopped waiting.
     let _ = reply.send(result);
 }
 
 /// Open an SFTP channel beside the shell and answer its request with the
-/// channel's stream. The stream goes on to the SFTP worker's own runtime;
-/// the connection's session task stays here, on the terminal's.
-async fn answer_sftp(handle: &SshHandle, fingerprint: String, request: SftpChannelRequest) {
+/// channel's stream, which holds `lease` for as long as it is there. The
+/// stream goes on to the SFTP worker's own runtime; the connection's
+/// session task stays here, on the terminal's.
+async fn answer_sftp(
+    handle: &SshHandle,
+    fingerprint: String,
+    lease: watch::Receiver<()>,
+    request: SftpChannelRequest,
+) {
     let result = open_sftp_channel(handle, EXEC_TIMEOUT)
         .await
         .map(|stream| SftpChannel {
-            stream,
+            stream: Box::new(Leased {
+                stream,
+                _lease: lease,
+            }),
             fingerprint,
         })
         .map_err(|error| describe_error(&error));
     // The asker may have stopped waiting.
     let _ = request.reply.send(result);
+}
+
+/// Once the server has ended the shell, keep the connection for the SFTP
+/// channels still open on it, until the last one goes: the shell's end is
+/// not theirs, as ssh waits for its forwarded connections once the shell
+/// exits. A shell that logs itself out after a while without input
+/// (`TMOUT`) would otherwise cut off 文件's transfer (issue #209); 文件
+/// lets its channel go once its queue is done.
+///
+/// Nothing new opens on the connection meanwhile: asked for a channel, the
+/// asker hears there is no connection. Nor does the terminal stop it: a
+/// reconnect starts a new connection beside this one, and a closed tab
+/// closes its 文件, which closes the channel.
+async fn outlive_shell(
+    leases: &watch::Sender<()>,
+    commands: &mut tokio_mpsc::UnboundedReceiver<TerminalTransportCommand>,
+) {
+    let closed = leases.closed();
+    tokio::pin!(closed);
+    loop {
+        tokio::select! {
+            () = &mut closed => return,
+            // Requests are dropped, which closes their answers.
+            command = commands.recv() => {
+                if command.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    closed.await;
+}
+
+/// An SFTP channel's stream, holding its lease on the connection (see
+/// [`outlive_shell`]) until the SFTP session lets the stream go.
+struct Leased {
+    stream: Box<dyn super::ChannelStream>,
+    _lease: watch::Receiver<()>,
+}
+
+impl AsyncRead for Leased {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Leased {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+/// Start a command beside the shell and answer its request with the
+/// command, to be read on the asker's runtime: only the start waits in the
+/// sidebar's line, a round trip, however long the command runs.
+async fn answer_open_exec(handle: &SshHandle, request: ExecChannelRequest) {
+    let ExecChannelRequest { command, reply } = request;
+    let result = open_exec(handle, &command, EXEC_TIMEOUT)
+        .await
+        .map(|channel| {
+            BackgroundCommand::new(move |limits, stop| {
+                Box::pin(async move {
+                    channel
+                        .finish(limits, stop)
+                        .await
+                        .map_err(|error| describe_error(&error))
+                })
+            })
+        })
+        .map_err(|error| describe_error(&error));
+    // The asker may have stopped waiting.
+    let _ = reply.send(result);
 }
 
 #[cfg(test)]
@@ -324,6 +513,11 @@ mod tests {
         input: Vec<u8>,
         /// Every command run through an exec channel, in order.
         execs: Vec<String>,
+        /// How each connection ended, in order: `Ok` for a client that said
+        /// goodbye, the server's error for one that went without a word.
+        endings: Vec<Result<(), String>>,
+        /// What the server sends before the login, if anything.
+        banner: Option<String>,
     }
 
     #[derive(Clone)]
@@ -335,6 +529,16 @@ mod tests {
         /// This connection answered [`TestAuth::KeyboardPassword`]'s
         /// password question correctly.
         password_answered: bool,
+        /// How far this connection got through [`TestAuth::Totp`]'s rounds.
+        totp_stage: u8,
+        /// Answers only the first session channel of a connection, and
+        /// leaves the others waiting for good, as an H3C switch out of
+        /// lines does (issue #102).
+        answers_one_channel: bool,
+        /// Session channels this connection was asked to open.
+        channels: usize,
+        /// The ones left unanswered, held so they stay so.
+        unanswered: Arc<Mutex<Vec<server::ChannelOpenHandle>>>,
     }
 
     #[derive(Clone)]
@@ -344,6 +548,36 @@ mod tests {
         KeyboardInteractive,
         /// The password, through keyboard-interactive only, as ESXi takes it.
         KeyboardPassword,
+        /// A one-time code of [`TOTP_SECRET`], asked as the shape says.
+        Totp(TotpShape),
+    }
+
+    /// The secret of [`TestAuth::Totp`]'s codes.
+    const TOTP_SECRET: &str = "JBSWY3DPEHPK3PXP";
+    /// What the server in the user's screenshot asks.
+    const SCREENSHOT_QUESTION: &str = "Please enter the mobile app OTP verification code: ";
+
+    /// How a server that wants a one-time code puts its questions.
+    #[derive(Clone, Copy)]
+    enum TotpShape {
+        /// The password, then the code with this question, a round each.
+        PasswordThenCode(&'static str),
+        /// The password and the code with this question, in one round.
+        Together(&'static str),
+        /// Only `Code: `, under these instructions.
+        Explained(&'static str),
+        /// The code alone, with this question.
+        CodeOnly(&'static str),
+    }
+
+    /// The codes a server takes now: this one and the ones either side.
+    fn current_codes() -> Vec<String> {
+        use crate::ssh::totp;
+        let secret = totp::parse_secret(TOTP_SECRET).unwrap();
+        let step = totp::current_step();
+        [step - 1, step, step + 1]
+            .map(|step| totp::code(&secret, step).to_string())
+            .into()
     }
 
     impl TestAuth {
@@ -351,7 +585,7 @@ mod tests {
             let method = match self {
                 Self::Password => MethodKind::Password,
                 Self::PublicKey(_) => MethodKind::PublicKey,
-                Self::KeyboardInteractive | Self::KeyboardPassword => {
+                Self::KeyboardInteractive | Self::KeyboardPassword | Self::Totp(_) => {
                     MethodKind::KeyboardInteractive
                 }
             };
@@ -395,6 +629,60 @@ mod tests {
         }
     }
 
+    impl TestServer {
+        /// One round of [`TestAuth::Totp`].
+        fn totp_question(
+            &mut self,
+            shape: TotpShape,
+            response: Option<server::Response<'_>>,
+        ) -> server::Auth {
+            let ask =
+                |instructions: &'static str, questions: &[&'static str]| server::Auth::Partial {
+                    name: Cow::Borrowed(""),
+                    instructions: Cow::Borrowed(instructions),
+                    prompts: Cow::Owned(
+                        questions
+                            .iter()
+                            .map(|question| (Cow::Borrowed(*question), false))
+                            .collect(),
+                    ),
+                };
+            let Some(response) = response else {
+                self.totp_stage = 0;
+                return match shape {
+                    TotpShape::PasswordThenCode(_) => ask("", &["Password: "]),
+                    TotpShape::Together(question) => ask("", &["Password: ", question]),
+                    TotpShape::Explained(instructions) => ask(instructions, &["Code: "]),
+                    TotpShape::CodeOnly(question) => ask("", &[question]),
+                };
+            };
+            let answers: Vec<Vec<u8>> = response.map(|answer| answer.as_ref().to_vec()).collect();
+            let password = |answer: &[u8]| answer == TEST_PASSWORD.as_bytes();
+            let code = |answer: &[u8]| current_codes().iter().any(|code| code.as_bytes() == answer);
+            match (shape, self.totp_stage, answers.as_slice()) {
+                (TotpShape::PasswordThenCode(question), 0, [answer]) if password(answer) => {
+                    self.totp_stage = 1;
+                    ask("", &[question])
+                }
+                (TotpShape::PasswordThenCode(_), 1, [answer]) if code(answer) => {
+                    server::Auth::Accept
+                }
+                (TotpShape::Together(_), 0, [first, second]) if password(first) && code(second) => {
+                    server::Auth::Accept
+                }
+                (TotpShape::Explained(_) | TotpShape::CodeOnly(_), 0, [answer]) if code(answer) => {
+                    server::Auth::Accept
+                }
+                _ => server::Auth::Reject {
+                    proceed_with_methods: Some(MethodSet::from(
+                        &[MethodKind::KeyboardInteractive][..],
+                    )),
+                    partial_success: false,
+                },
+            }
+        }
+    }
+
     impl server::Server for TestServer {
         type Handler = Self;
 
@@ -405,6 +693,15 @@ mod tests {
 
     impl server::Handler for TestServer {
         type Error = russh::Error;
+
+        async fn authentication_banner(&mut self) -> Result<Option<String>, Self::Error> {
+            Ok(self
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .banner
+                .clone())
+        }
 
         async fn auth_password(
             &mut self,
@@ -430,10 +727,10 @@ mod tests {
         async fn auth_publickey(
             &mut self,
             _: &str,
-            public_key: &PublicKey,
+            key: server::VerifiedPublicKey<'_>,
         ) -> Result<server::Auth, Self::Error> {
             Ok(match &self.auth {
-                TestAuth::PublicKey(expected) if expected == public_key => server::Auth::Accept,
+                TestAuth::PublicKey(expected) if expected == key.public_key => server::Auth::Accept,
                 TestAuth::PublicKey(_) => server::Auth::reject(),
                 _ => server::Auth::UnsupportedMethod,
             })
@@ -448,6 +745,7 @@ mod tests {
             match self.auth {
                 TestAuth::KeyboardInteractive => {}
                 TestAuth::KeyboardPassword => return Ok(self.password_question(response)),
+                TestAuth::Totp(shape) => return Ok(self.totp_question(shape, response)),
                 _ => return Ok(server::Auth::UnsupportedMethod),
             }
             let Some(mut response) = response else {
@@ -479,7 +777,15 @@ mod tests {
             reply: server::ChannelOpenHandle,
             _: &mut server::Session,
         ) -> Result<(), Self::Error> {
-            reply.accept().await;
+            self.channels += 1;
+            if self.answers_one_channel && self.channels > 1 {
+                self.unanswered
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(reply);
+            } else {
+                reply.accept().await;
+            }
             Ok(())
         }
 
@@ -544,6 +850,22 @@ mod tests {
             Ok(())
         }
 
+        /// Starts SFTP, as far as opening a channel for 文件 goes: what is
+        /// sent on it comes back, as on the shell's.
+        async fn subsystem_request(
+            &mut self,
+            channel: russh::ChannelId,
+            name: &str,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            if name == "sftp" {
+                session.channel_success(channel)?;
+            } else {
+                session.channel_failure(channel)?;
+            }
+            Ok(())
+        }
+
         async fn window_change_request(
             &mut self,
             _: russh::ChannelId,
@@ -575,6 +897,14 @@ mod tests {
                 session.exit_status_request(channel, 7)?;
                 session.eof(channel)?;
                 session.close(channel)?;
+            } else if data == b"exit late\n" {
+                // The status after the EOF, which servers are free to do.
+                session.eof(channel)?;
+                session.exit_status_request(channel, 5)?;
+                session.close(channel)?;
+            } else if data == b"drop\n" {
+                // The connection ends there, with nothing said.
+                return Err(russh::Error::Disconnect);
             } else {
                 session.data(channel, data.to_vec())?;
             }
@@ -585,13 +915,34 @@ mod tests {
     struct RunningTestServer {
         port: u16,
         state: Arc<Mutex<ServerState>>,
-        handle: server::RunningServerHandle,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
         thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl RunningTestServer {
+        /// How the connections ended, once `count` have.
+        fn endings(&self, count: usize) -> Vec<Result<(), String>> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let endings = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .endings
+                    .clone();
+                if endings.len() >= count || std::time::Instant::now() > deadline {
+                    return endings;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     impl Drop for RunningTestServer {
         fn drop(&mut self) {
-            self.handle.shutdown("test complete".into());
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
             if let Some(thread) = self.thread.take() {
                 thread.join().unwrap();
             }
@@ -620,6 +971,14 @@ mod tests {
     fn start_server_replying(
         auth: TestAuth,
         probe_reply: fn(&str) -> Option<&'static str>,
+    ) -> Option<RunningTestServer> {
+        start_server_with(auth, probe_reply, false)
+    }
+
+    fn start_server_with(
+        auth: TestAuth,
+        probe_reply: fn(&str) -> Option<&'static str>,
+        answers_one_channel: bool,
     ) -> Option<RunningTestServer> {
         let state = Arc::new(Mutex::new(ServerState::default()));
         let server_state = state.clone();
@@ -651,17 +1010,44 @@ mod tests {
                     ..server::Config::default()
                 });
                 let mut server = TestServer {
-                    state: server_state,
+                    state: server_state.clone(),
                     auth,
                     probe_reply,
                     password_answered: false,
+                    totp_stage: 0,
+                    answers_one_channel,
+                    channels: 0,
+                    unanswered: Arc::default(),
                 };
-                let running = server.run_on_socket(config, &listener);
-                ready_tx.send(Ok((port, running.handle()))).unwrap();
-                running.await.unwrap();
+                let (stop, mut stopped) = tokio::sync::oneshot::channel();
+                ready_tx.send(Ok((port, stop))).unwrap();
+                // Each connection on its own, so how it ended is seen.
+                loop {
+                    let socket = tokio::select! {
+                        _ = &mut stopped => break,
+                        accepted = listener.accept() => match accepted {
+                            Ok((socket, _)) => socket,
+                            Err(_) => break,
+                        },
+                    };
+                    let handler = server.new_client(None);
+                    let config = config.clone();
+                    let state = server_state.clone();
+                    tokio::spawn(async move {
+                        let ended = match server::run_stream(config, socket, handler).await {
+                            Ok(session) => session.await,
+                            Err(error) => Err(error),
+                        };
+                        state
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .endings
+                            .push(ended.map_err(|error| error.to_string()));
+                    });
+                }
             });
         });
-        let (port, handle) = match ready_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+        let (port, stop) = match ready_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
             Ok(server) => server,
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 thread.join().unwrap();
@@ -672,7 +1058,7 @@ mod tests {
         Some(RunningTestServer {
             port,
             state,
-            handle,
+            stop: Some(stop),
             thread: Some(thread),
         })
     }
@@ -733,6 +1119,11 @@ mod tests {
         latency: Option<Latency>,
         /// The answers to the commands run beside the shell, in order.
         execs: Vec<crate::terminal::ExecResult>,
+        /// How the commands started beside the shell for the AI assistant
+        /// ended, in order.
+        background: Vec<Result<crate::terminal::ExecOutcome, String>>,
+        /// What the connection told its log until the shell was up.
+        log: Vec<crate::connection::LogEntry>,
     }
 
     /// Connect, answer whatever is asked, then shut down. The report says what
@@ -743,12 +1134,35 @@ mod tests {
         secrets: SharedSecretSource,
         wait_for_host_os: bool,
         execs: &[&str],
+        answer: impl FnMut(&ConnectionPromptKind) -> ConnectionPromptReply,
+    ) -> ConnectionReport {
+        connect_running(
+            login,
+            known_hosts,
+            secrets,
+            wait_for_host_os,
+            execs,
+            &[],
+            answer,
+        )
+    }
+
+    /// As [`connect`], also starting `background` commands beside the
+    /// shell and reading each on a runtime of the test's own, as the AI
+    /// assistant reads them.
+    fn connect_running(
+        login: HostLogin,
+        known_hosts: &Path,
+        secrets: SharedSecretSource,
+        wait_for_host_os: bool,
+        execs: &[&str],
+        background: &[&str],
         mut answer: impl FnMut(&ConnectionPromptKind) -> ConnectionPromptReply,
     ) -> ConnectionReport {
         let mut report = ConnectionReport::default();
         let provider =
             SshTerminalTransportProvider::with_connector(SshConnector::new(known_hosts, secrets));
-        let factory = provider.factory_for(&login);
+        let factory = provider.factory_for(&login, &RememberedSecrets::default());
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = async_channel::unbounded();
         let (done_tx, done_rx) = mpsc::channel();
@@ -763,6 +1177,7 @@ mod tests {
         });
         loop {
             match event_rx.recv_blocking().unwrap() {
+                TerminalTransportEvent::Log(entry) => report.log.push(entry),
                 TerminalTransportEvent::Prompt(prompt) => {
                     report.prompts.push(prompt.kind().clone());
                     command_tx
@@ -774,7 +1189,9 @@ mod tests {
                 }
                 TerminalTransportEvent::Started => break,
                 TerminalTransportEvent::Failed(error) => panic!("SSH failed: {error}"),
+                TerminalTransportEvent::Lost(reason) => panic!("connection lost: {reason}"),
                 TerminalTransportEvent::Exited { .. } => panic!("unexpected early exit"),
+                TerminalTransportEvent::NeedsLegacyAlgorithms => panic!("old algorithms only"),
                 TerminalTransportEvent::HostOsDetected(_)
                 | TerminalTransportEvent::Latency(_)
                 | TerminalTransportEvent::WorkingDirectory(_)
@@ -822,8 +1239,36 @@ mod tests {
             report.execs.push(
                 receiver
                     .recv_timeout(EXEC_TIMEOUT)
-                    .expect("a command beside the shell was never answered"),
+                    .expect("a command beside the shell was never answered")
+                    .map(|output| String::from_utf8_lossy(&output).into_owned()),
             );
+        }
+        let reader = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for command in background {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            command_tx
+                .send(TerminalTransportCommand::OpenExec(ExecChannelRequest {
+                    command: command.to_string(),
+                    reply,
+                }))
+                .unwrap();
+            let limits = crate::terminal::ExecLimits {
+                head: 1024,
+                tail: 1024,
+            };
+            report.background.push(reader.block_on(async {
+                let started = tokio::time::timeout(EXEC_TIMEOUT, answer)
+                    .await
+                    .expect("a command for the assistant was never started")
+                    .expect("answered");
+                match started {
+                    Ok(command) => command.finish(limits, std::future::pending()).await,
+                    Err(error) => Err(error),
+                }
+            }));
         }
         command_tx.send(TerminalTransportCommand::Shutdown).unwrap();
         done_rx
@@ -856,7 +1301,8 @@ mod tests {
             &known_hosts,
             Arc::new(NoSecretStore),
         ));
-        let factory = provider.factory_for(&HostLogin::of(&host, None));
+        let factory =
+            provider.factory_for(&HostLogin::of(&host, None), &RememberedSecrets::default());
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = async_channel::unbounded();
         let worker = thread::spawn(move || {
@@ -871,6 +1317,7 @@ mod tests {
         let mut ready = false;
         while std::time::Instant::now() < deadline && !(started && ready) {
             match event_rx.recv_blocking().unwrap() {
+                TerminalTransportEvent::Log(_) => {}
                 TerminalTransportEvent::Prompt(prompt) => match prompt.kind() {
                     ConnectionPromptKind::UnknownHost(_) => command_tx
                         .send(TerminalTransportCommand::PromptReply {
@@ -897,7 +1344,9 @@ mod tests {
                     ready |= String::from_utf8_lossy(&bytes).contains("ready")
                 }
                 TerminalTransportEvent::Failed(error) => panic!("SSH failed: {error}"),
+                TerminalTransportEvent::Lost(reason) => panic!("connection lost: {reason}"),
                 TerminalTransportEvent::Exited { .. } => panic!("unexpected early exit"),
+                TerminalTransportEvent::NeedsLegacyAlgorithms => panic!("old algorithms only"),
             }
         }
         assert!(started && ready);
@@ -932,7 +1381,8 @@ mod tests {
 
         // A second connection must trust the saved key without prompting and
         // an active close must return the worker within the shutdown bound.
-        let factory = provider.factory_for(&HostLogin::of(&host, None));
+        let factory =
+            provider.factory_for(&HostLogin::of(&host, None), &RememberedSecrets::default());
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = async_channel::unbounded();
         let (done_tx, done_rx) = mpsc::channel();
@@ -978,6 +1428,231 @@ mod tests {
         assert_eq!(state.pty, Some(("xterm-256color".into(), 90, 30, 810, 540)));
         assert_eq!(state.resize, Some((120, 40, 1200, 800)));
         assert_eq!(state.input, b"hello\nexit\n");
+    }
+
+    /// A terminal logged in to `server`, its shell up: what it is sent,
+    /// what it tells, and the thread it runs on.
+    struct OpenTerminal {
+        commands: mpsc::Sender<TerminalTransportCommand>,
+        events: async_channel::Receiver<TerminalTransportEvent>,
+        worker: thread::JoinHandle<Result<()>>,
+        _directory: tempfile::TempDir,
+    }
+
+    fn open_terminal(server: &RunningTestServer) -> OpenTerminal {
+        let directory = tempfile::tempdir().unwrap();
+        let provider = SshTerminalTransportProvider::with_connector(SshConnector::new(
+            directory.path().join("known_hosts"),
+            Arc::new(NoSecretStore),
+        ));
+        let factory = provider.factory_for(
+            &HostLogin::of(&password_host(server.port), None),
+            &RememberedSecrets::default(),
+        );
+        let (commands, command_rx) = mpsc::channel();
+        let (event_tx, events) = async_channel::unbounded();
+        let worker = thread::spawn(move || {
+            factory
+                .create()
+                .run(TerminalSize::DEFAULT, command_rx, event_tx)
+        });
+        loop {
+            match events.recv_blocking().unwrap() {
+                TerminalTransportEvent::Prompt(prompt) => commands
+                    .send(TerminalTransportCommand::PromptReply {
+                        request_id: prompt.request_id(),
+                        reply: trust_and_type_password(prompt.kind()),
+                    })
+                    .unwrap(),
+                TerminalTransportEvent::Started => break,
+                TerminalTransportEvent::Failed(error) => panic!("SSH failed: {error}"),
+                _ => {}
+            }
+        }
+        OpenTerminal {
+            commands,
+            events,
+            worker,
+            _directory: directory,
+        }
+    }
+
+    impl OpenTerminal {
+        /// Type `line`, then wait for how the shell ends.
+        fn end_with(self, line: &[u8]) -> TerminalTransportEvent {
+            self.commands
+                .send(TerminalTransportCommand::Write(line.to_vec()))
+                .unwrap();
+            let end = loop {
+                if let end @ (TerminalTransportEvent::Exited { .. }
+                | TerminalTransportEvent::Lost(_)
+                | TerminalTransportEvent::Failed(_)) = self.events.recv_blocking().unwrap()
+                {
+                    break end;
+                }
+            };
+            self.worker.join().unwrap().unwrap();
+            end
+        }
+    }
+
+    /// A connection that drops under the shell says why, rather than
+    /// passing for a shell that exited with 0 (issue #140).
+    #[test]
+    fn a_connection_lost_under_the_shell_says_why() {
+        let Some(server) = start_server(TestAuth::Password) else {
+            return;
+        };
+        let end = open_terminal(&server).end_with(b"drop\n");
+        // Closed or reset, as the systems' sockets go.
+        assert!(
+            matches!(&end, TerminalTransportEvent::Lost(reason) if !reason.is_empty()),
+            "{end:?}"
+        );
+    }
+
+    #[test]
+    fn an_exit_status_after_the_eof_still_counts() {
+        let Some(server) = start_server(TestAuth::Password) else {
+            return;
+        };
+        let end = open_terminal(&server).end_with(b"exit late\n");
+        assert!(
+            matches!(
+                end,
+                TerminalTransportEvent::Exited {
+                    code: 5,
+                    signal: None
+                }
+            ),
+            "{end:?}"
+        );
+        // And the connection then says goodbye.
+        assert_eq!(server.endings(1), [Ok(())]);
+    }
+
+    /// The server ending the shell (an idle `TMOUT`, `exit`) leaves the
+    /// connection to the SFTP channel 文件 has on it, until that goes
+    /// (issue #209).
+    #[test]
+    fn an_sftp_channel_keeps_the_connection_after_the_shell_exits() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let Some(server) = start_server(TestAuth::Password) else {
+            return;
+        };
+        let terminal = open_terminal(&server);
+        let open_sftp = || {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            terminal
+                .commands
+                .send(TerminalTransportCommand::OpenSftp(SftpChannelRequest {
+                    reply,
+                }))
+                .unwrap();
+            answer
+        };
+        let mut channel = open_sftp()
+            .blocking_recv()
+            .expect("answered")
+            .expect("opened");
+
+        terminal
+            .commands
+            .send(TerminalTransportCommand::Write(b"exit\n".to_vec()))
+            .unwrap();
+        loop {
+            match terminal.events.recv_blocking().unwrap() {
+                TerminalTransportEvent::Exited { code: 7, .. } => break,
+                end @ (TerminalTransportEvent::Exited { .. }
+                | TerminalTransportEvent::Lost(_)
+                | TerminalTransportEvent::Failed(_)) => panic!("{end:?}"),
+                _ => {}
+            }
+        }
+
+        // The channel still carries what it is sent, and the server echoes.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let echoed = runtime.block_on(async {
+            channel.stream.write_all(b"still here").await.unwrap();
+            let mut echoed = [0; 10];
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                channel.stream.read_exact(&mut echoed),
+            )
+            .await
+            .expect("echoed in time")
+            .unwrap();
+            echoed
+        });
+        assert_eq!(&echoed, b"still here");
+        // Nothing new opens on it: the asker hears so at once.
+        let refused = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(3), open_sftp()).await });
+        assert!(refused.expect("answered in time").is_err());
+        // Nor does the terminal's going on to a new connection end it.
+        terminal
+            .commands
+            .send(TerminalTransportCommand::Shutdown)
+            .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(!terminal.worker.is_finished());
+        assert_eq!(server.endings(0), []);
+
+        // Once the channel goes, so does the connection, with a goodbye.
+        // (russh closes a channel's stream from a task.)
+        runtime.block_on(async { drop(channel) });
+        terminal.worker.join().unwrap().unwrap();
+        assert_eq!(server.endings(1), [Ok(())]);
+    }
+
+    /// The shell exiting with no SFTP channel open ends the connection at
+    /// once, as before.
+    #[test]
+    fn a_shell_exiting_alone_ends_the_connection() {
+        let Some(server) = start_server(TestAuth::Password) else {
+            return;
+        };
+        let terminal = open_terminal(&server);
+        // One opened and let go again holds nothing.
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        terminal
+            .commands
+            .send(TerminalTransportCommand::OpenSftp(SftpChannelRequest {
+                reply,
+            }))
+            .unwrap();
+        let channel = answer.blocking_recv().expect("answered").expect("opened");
+        // russh closes a channel's stream from a task.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async { drop(channel) });
+        let end = terminal.end_with(b"exit\n");
+        assert!(
+            matches!(end, TerminalTransportEvent::Exited { code: 7, .. }),
+            "{end:?}"
+        );
+        assert_eq!(server.endings(1), [Ok(())]);
+    }
+
+    /// Closing the tab tells the server, which a runtime ending at once
+    /// would not let it (issue #140).
+    #[test]
+    fn closing_a_terminal_says_goodbye_to_the_server() {
+        let Some(server) = start_server(TestAuth::Password) else {
+            return;
+        };
+        let terminal = open_terminal(&server);
+        terminal
+            .commands
+            .send(TerminalTransportCommand::Shutdown)
+            .unwrap();
+        terminal.worker.join().unwrap().unwrap();
+        assert_eq!(server.endings(1), [Ok(())]);
     }
 
     /// Trust the host on first sight and answer the password prompt.
@@ -1166,7 +1841,12 @@ mod tests {
                 "wrong",
             )
             .unwrap();
-        let login = HostLogin::with_credential("127.0.0.1", server.port, &credential);
+        let login = HostLogin::with_credential(
+            "127.0.0.1",
+            server.port,
+            credential.user.as_ref(),
+            &credential,
+        );
 
         let connector = SshConnector::new(directory.path().join("known_hosts"), keychain);
         assert_eq!(
@@ -1229,11 +1909,8 @@ mod tests {
     /// `agent`.
     #[cfg(unix)]
     fn agent_login(port: u16, agent: std::path::PathBuf, known_hosts: &Path) -> Result<(), String> {
-        let login = HostLogin::with_credential(
-            "127.0.0.1",
-            port,
-            &credential(crate::host::CredentialKind::Agent),
-        );
+        let saved = credential(crate::host::CredentialKind::Agent);
+        let login = HostLogin::with_credential("127.0.0.1", port, saved.user.as_ref(), &saved);
         let connector = SshConnector::new(known_hosts, Arc::new(NoSecretStore))
             .with_agent(crate::ssh::AgentLocation::At(agent));
         test_through(connector, crate::connection::LoginTest::saved(login))
@@ -1675,6 +2352,41 @@ mod tests {
         }
     }
 
+    /// Issue #212: the server's banner comes to the terminal, as Tailscale's
+    /// check sends its sign-in link.
+    #[test]
+    fn the_servers_banner_comes_to_the_terminal() {
+        let Some(server) = start_server(TestAuth::Password) else {
+            eprintln!(
+                "loopback sockets are unavailable in this sandbox; skipping integration body"
+            );
+            return;
+        };
+        server
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .banner = Some("Visit: https://login.tailscale.com/a/1\r\n".into());
+        let directory = tempfile::tempdir().unwrap();
+        let report = connect(
+            HostLogin::of(&password_host(server.port), None),
+            &directory.path().join("known_hosts"),
+            Arc::new(NoSecretStore),
+            false,
+            &[],
+            trust_and_type_password,
+        );
+        let banners: Vec<_> = report
+            .log
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                crate::connection::LogEvent::Banner(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(banners, ["Visit: https://login.tailscale.com/a/1"]);
+    }
+
     #[test]
     fn commands_beside_the_shell_run_on_the_terminals_own_connection() {
         let Some(server) = start_server_replying(TestAuth::Password, tool_reply) else {
@@ -1747,7 +2459,7 @@ mod tests {
         assert_eq!(
             report.execs,
             vec![Err(
-                "这个终端经由堡垒机打开，只能使用终端本身，不能另外执行命令".to_string()
+                "这个终端只能使用终端本身（堡垒机拉起的外部连接，或设了「网络设备 / 受限 Shell」的主机），不能另外执行命令".to_string()
             )]
         );
         assert_eq!(report.host_os, None);
@@ -1759,6 +2471,147 @@ mod tests {
             .execs
             .clone();
         assert!(execs.is_empty(), "{execs:?}");
+    }
+
+    #[test]
+    fn a_command_for_the_assistant_is_read_apart_with_its_status() {
+        let Some(server) = start_server_replying(TestAuth::Password, tool_reply) else {
+            eprintln!(
+                "loopback sockets are unavailable in this sandbox; skipping integration body"
+            );
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let known_hosts = directory.path().join("known_hosts");
+
+        let report = connect_running(
+            HostLogin::of(&password_host(server.port), None),
+            &known_hosts,
+            Arc::new(NoSecretStore),
+            false,
+            &[],
+            &[CLI_COMMAND],
+            trust_and_type_password,
+        );
+
+        // Both outputs apart, and the status the server sent after the EOF.
+        let outcome = report.background[0].as_ref().unwrap();
+        assert_eq!(outcome.stdout.head(), b"out");
+        assert_eq!(outcome.stderr.head(), b"err");
+        assert_eq!(
+            outcome.end,
+            crate::terminal::ExecEnd::Exited(Some(crate::ssh::ExecExit::Code(3)))
+        );
+    }
+
+    #[test]
+    fn a_bastion_terminal_starts_no_command_for_the_assistant() {
+        let Some(server) = start_server_replying(TestAuth::Password, tool_reply) else {
+            eprintln!(
+                "loopback sockets are unavailable in this sandbox; skipping integration body"
+            );
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let known_hosts = directory.path().join("known_hosts");
+        let mut login = HostLogin::of(&password_host(server.port), None);
+        login.shell_only = true;
+
+        let report = connect_running(
+            login,
+            &known_hosts,
+            Arc::new(NoSecretStore),
+            false,
+            &[],
+            &["uptime"],
+            trust_and_type_password,
+        );
+
+        assert_eq!(
+            report.background,
+            vec![Err(
+                "这个终端只能使用终端本身（堡垒机拉起的外部连接，或设了「网络设备 / 受限 Shell」的主机），不能另外执行命令".to_string()
+            )]
+        );
+        let execs = server
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .execs
+            .clone();
+        assert!(execs.is_empty(), "{execs:?}");
+    }
+
+    /// A host that never answers a channel beside the shell (an H3C switch
+    /// out of lines, issue #102) shows its shell at once all the same: the
+    /// probe waits beside it. It used to be waited for first, leaving the
+    /// terminal blank but for its cursor.
+    #[test]
+    fn a_host_that_never_answers_the_probe_still_shows_its_shell() {
+        let Some(server) = start_server_with(TestAuth::Password, alpine_probe_reply, true) else {
+            eprintln!(
+                "loopback sockets are unavailable in this sandbox; skipping integration body"
+            );
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let provider = SshTerminalTransportProvider::with_connector(SshConnector::new(
+            directory.path().join("known_hosts"),
+            Arc::new(NoSecretStore),
+        ));
+        let factory = provider.factory_for(
+            &HostLogin::of(&password_host(server.port), None),
+            &RememberedSecrets::default(),
+        );
+        let (command_tx, command_rx) = mpsc::channel();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let worker = thread::spawn(move || {
+            factory
+                .create()
+                .run(TerminalSize::DEFAULT, command_rx, event_tx)
+        });
+        let deadline = std::time::Instant::now() + PROBE_PATIENCE / 2;
+        let mut output = Vec::new();
+        while !output.ends_with(b"ready\r\n") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the shell never showed: {:?}",
+                String::from_utf8_lossy(&output)
+            );
+            match event_rx.try_recv() {
+                Ok(TerminalTransportEvent::Prompt(prompt)) => command_tx
+                    .send(TerminalTransportCommand::PromptReply {
+                        request_id: prompt.request_id(),
+                        reply: trust_and_type_password(prompt.kind()),
+                    })
+                    .unwrap(),
+                Ok(TerminalTransportEvent::Output(bytes)) => output.extend(bytes),
+                Ok(TerminalTransportEvent::Failed(error)) => panic!("SSH failed: {error}"),
+                Ok(_) => {}
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        // And it takes what is typed.
+        command_tx
+            .send(TerminalTransportCommand::Write(b"hi\n".to_vec()))
+            .unwrap();
+        let echoed = std::time::Instant::now() + Duration::from_secs(2);
+        while !output.ends_with(b"hi\n") && std::time::Instant::now() < echoed {
+            match event_rx.try_recv() {
+                Ok(TerminalTransportEvent::Output(bytes)) => output.extend(bytes),
+                Ok(_) => {}
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        assert!(
+            output.ends_with(b"hi\n"),
+            "{:?}",
+            String::from_utf8_lossy(&output)
+        );
+        // The probe never ran.
+        assert!(server.state.lock().unwrap().execs.is_empty());
+        drop(command_tx);
+        let _ = worker.join();
     }
 
     #[test]
@@ -1846,7 +2699,12 @@ mod tests {
             .with_key_path(key_path.to_string_lossy().into_owned()),
         );
         connect(
-            HostLogin::with_credential("127.0.0.1", key_server.port, &key_credential),
+            HostLogin::with_credential(
+                "127.0.0.1",
+                key_server.port,
+                key_credential.user.as_ref(),
+                &key_credential,
+            ),
             &directory.path().join("key-known-hosts"),
             Arc::new(NoSecretStore),
             false,
@@ -2006,6 +2864,220 @@ mod tests {
         assert_eq!(asked, 1);
     }
 
+    /// A host that fills in one-time codes asked as `wording` says, `None`
+    /// for the usual wordings, logging in as `auth`.
+    fn coded_host(port: u16, auth: AuthKind, wording: Option<&str>) -> Host {
+        Host::new(
+            crate::host::HostId(1),
+            crate::host::HostDraft::new("coded", "127.0.0.1", port, "tester", auth, None)
+                .with_totp(Some(crate::host::TotpSettings {
+                    prompt: wording.map(Into::into),
+                })),
+        )
+    }
+
+    /// A keychain with the code's secret of `host`, and its password.
+    fn coded_keychain(host: &Host, password: bool) -> Arc<InMemorySecretStore> {
+        let keychain = Arc::new(InMemorySecretStore::default());
+        keychain.set(&host.totp_secret(), TOTP_SECRET).unwrap();
+        if password {
+            keychain
+                .set(&host.password_secret(), TEST_PASSWORD)
+                .unwrap();
+        }
+        keychain
+    }
+
+    /// Trust the host and nothing else: a question for a code fails the test.
+    fn trust_only(kind: &ConnectionPromptKind) -> ConnectionPromptReply {
+        match kind {
+            ConnectionPromptKind::UnknownHost(_) => ConnectionPromptReply::TrustAndSave,
+            other => panic!("unexpected prompt: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_host_fills_in_the_one_time_code_its_server_asks_for() {
+        let shapes = [
+            // The screenshot's server, matched by the host's wording.
+            (
+                TotpShape::PasswordThenCode(SCREENSHOT_QUESTION),
+                Some("Please enter the mobile app OTP verification code"),
+            ),
+            // The same, by the usual wordings.
+            (TotpShape::PasswordThenCode(SCREENSHOT_QUESTION), None),
+            (TotpShape::Together("Verification code: "), None),
+            (
+                TotpShape::Explained("Please enter the mobile app OTP verification code."),
+                Some("OTP verification code"),
+            ),
+        ];
+        for (shape, wording) in shapes {
+            let Some(server) = start_server(TestAuth::Totp(shape)) else {
+                eprintln!("loopback sockets are unavailable in this sandbox; skipping");
+                return;
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let host = coded_host(server.port, AuthKind::Password, wording);
+            let keychain = coded_keychain(&host, true);
+            connect_with_secrets(
+                host,
+                &directory.path().join("known_hosts"),
+                keychain,
+                trust_only,
+            );
+        }
+    }
+
+    #[test]
+    fn a_connection_nobody_can_answer_for_logs_in_with_the_code() {
+        let Some(server) = start_server(TestAuth::Totp(TotpShape::PasswordThenCode(
+            SCREENSHOT_QUESTION,
+        ))) else {
+            eprintln!("loopback sockets are unavailable in this sandbox; skipping");
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let known_hosts = directory.path().join("known_hosts");
+        trust_server_with_code(server.port, &known_hosts);
+
+        // The CLI's `exec`, with what the keychain has.
+        let host = coded_host(server.port, AuthKind::Password, None);
+        let (result, stdout, _) = run_cli_command(&host, &known_hosts, coded_keychain(&host, true));
+        assert_eq!(result.unwrap(), crate::ssh::ExecExit::Code(3));
+        assert_eq!(stdout, b"out");
+        // Without the secret, the code is a question nobody can answer.
+        let keychain = Arc::new(InMemorySecretStore::default());
+        keychain
+            .set(&host.password_secret(), TEST_PASSWORD)
+            .unwrap();
+        let (result, _, _) = run_cli_command(&host, &known_hosts, keychain);
+        assert_eq!(
+            result.unwrap_err().kind,
+            crate::ssh::ExecErrorKind::MissingCredential
+        );
+
+        // 测试连接, with what the form has typed.
+        let typed = |secret: &str| {
+            let mut login =
+                HostLogin::manual("127.0.0.1", server.port, "tester", AuthKind::Password);
+            login.totp = Some(Box::new(crate::host::TotpLogin {
+                prompt: None,
+                secret: SecretRef::totp(""),
+            }));
+            crate::connection::LoginTest::typed(login)
+                .with_password(TEST_PASSWORD)
+                .with_totp_secret(secret)
+        };
+        let test = |request| {
+            test_login(
+                request,
+                &known_hosts,
+                Arc::new(InMemorySecretStore::default()),
+                false,
+            )
+            .0
+        };
+        assert_eq!(test(typed(TOTP_SECRET)), Ok(()));
+        assert!(test(typed("")).is_err());
+    }
+
+    /// Trust the TOTP test server's key, logging in as the host form's
+    /// 测试连接 would.
+    fn trust_server_with_code(port: u16, known_hosts: &Path) {
+        let mut login = HostLogin::manual("127.0.0.1", port, "tester", AuthKind::Password);
+        login.totp = Some(Box::new(crate::host::TotpLogin {
+            prompt: None,
+            secret: SecretRef::totp(""),
+        }));
+        let (result, _) = test_login(
+            crate::connection::LoginTest::typed(login)
+                .with_password(TEST_PASSWORD)
+                .with_totp_secret(TOTP_SECRET),
+            known_hosts,
+            Arc::new(InMemorySecretStore::default()),
+            true,
+        );
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn a_code_without_its_secret_is_asked_alone() {
+        let Some(server) = start_server(TestAuth::Totp(TotpShape::PasswordThenCode(
+            SCREENSHOT_QUESTION,
+        ))) else {
+            eprintln!("loopback sockets are unavailable in this sandbox; skipping");
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let host = coded_host(server.port, AuthKind::Password, None);
+        // The password is saved; the code's secret is not.
+        let keychain = Arc::new(InMemorySecretStore::default());
+        keychain
+            .set(&host.password_secret(), TEST_PASSWORD)
+            .unwrap();
+        let report = connect_with_secrets(
+            host,
+            &directory.path().join("known_hosts"),
+            keychain,
+            |prompt| match prompt {
+                ConnectionPromptKind::UnknownHost(_) => ConnectionPromptReply::TrustAndSave,
+                ConnectionPromptKind::Authentication(authentication) => {
+                    let fields = crate::ssh::authentication_fields(authentication);
+                    assert_eq!(fields.len(), 1);
+                    assert_eq!(fields[0].label(), SCREENSHOT_QUESTION);
+                    ConnectionPromptReply::Answers(vec![ConnectionSecret::new(
+                        current_codes()[1].clone(),
+                    )])
+                }
+                other => panic!("unexpected prompt: {other:?}"),
+            },
+        );
+        let asked = report
+            .prompts
+            .iter()
+            .filter(|prompt| matches!(prompt, ConnectionPromptKind::Authentication(_)))
+            .count();
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn a_login_without_a_password_answers_only_the_code() {
+        let Some(server) = start_server(TestAuth::Totp(TotpShape::CodeOnly("Verification code: ")))
+        else {
+            eprintln!("loopback sockets are unavailable in this sandbox; skipping");
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let host = coded_host(server.port, AuthKind::NoPassword, None);
+        let keychain = coded_keychain(&host, false);
+        connect_with_secrets(
+            host,
+            &directory.path().join("known_hosts"),
+            keychain,
+            trust_only,
+        );
+
+        // A password the server asks for first is still not asked.
+        let Some(server) = start_server(TestAuth::Totp(TotpShape::PasswordThenCode(
+            "Verification code: ",
+        ))) else {
+            panic!("loopback became unavailable");
+        };
+        let mut login = HostLogin::manual("127.0.0.1", server.port, "tester", AuthKind::NoPassword);
+        login.totp = Some(Box::new(crate::host::TotpLogin {
+            prompt: None,
+            secret: SecretRef::totp(""),
+        }));
+        let (result, _) = test_login(
+            crate::connection::LoginTest::typed(login).with_totp_secret(TOTP_SECRET),
+            &directory.path().join("known_hosts"),
+            Arc::new(InMemorySecretStore::default()),
+            true,
+        );
+        assert!(result.is_err());
+    }
+
     /// A terminal connecting to a server whose key is not the one saved for
     /// it, stopped at the question about the key.
     struct ChangedKey {
@@ -2049,7 +3121,8 @@ mod tests {
                 &known_hosts,
                 Arc::new(NoSecretStore),
             ));
-            let factory = provider.factory_for(&HostLogin::of(&host, None));
+            let factory =
+                provider.factory_for(&HostLogin::of(&host, None), &RememberedSecrets::default());
             let (commands, command_rx) = mpsc::channel();
             let (event_tx, events) = async_channel::unbounded();
             let (done_tx, done) = mpsc::channel();
@@ -2062,9 +3135,13 @@ mod tests {
                     )
                     .unwrap();
             });
-            let prompt = match events.recv_blocking().unwrap() {
-                TerminalTransportEvent::Prompt(prompt) => prompt,
-                event => panic!("unexpected event: {event:?}"),
+            // What the log is told comes first: connecting, the server.
+            let prompt = loop {
+                match events.recv_blocking().unwrap() {
+                    TerminalTransportEvent::Prompt(prompt) => break prompt,
+                    TerminalTransportEvent::Log(_) => {}
+                    event => panic!("unexpected event: {event:?}"),
+                }
             };
             Some(Self {
                 server,

@@ -8,10 +8,12 @@ use std::{
 use super::terminal_panes::{TerminalPanes, terminal_drop_target};
 use crate::app::{CatalogIcon, CenterTab, ToggleTerminalBroadcast};
 use crate::i18n::t;
+use crate::shared::TabStrip;
 use crate::terminal::{LocalTerminalPanel, TerminalPanel};
+use gpui_kit::base::ResizeHandleContext;
 use gpui_kit::component::dock::{
-    BasePanelView, DockArea, DockAreaRenderer, DockContext, DockSkin, DropIndicator, NodeId,
-    PanelState, PanelStyle, TabGroupContext, TabGroupRenderer, TilesRenderer,
+    BasePanelView, DockArea, DockAreaRenderer, DockContext, DockPlacement, DockSkin, DropIndicator,
+    NodeId, PanelId, PanelState, PanelStyle, TabGroupContext, TabGroupRenderer,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _,
@@ -44,6 +46,10 @@ impl TabBarControls {
         // Bordered like the tab bar's own prefix: the bar's bottom line runs
         // under it, and the first tab, drawn without a left border, is set
         // off from it.
+        //
+        // The button is the ⌄ tab list's size (`shared::tab_list`): a 24px
+        // button with the title bar's 16px icon. The bar's own 12px was too
+        // small for many to find 命令广播 at all.
         h_flex()
             .id("tab-bar-controls")
             .test_support()
@@ -57,8 +63,12 @@ impl TabBarControls {
             .child(
                 Button::new("toggle-terminal-broadcast")
                     .ghost()
-                    .xsmall()
-                    .icon(Icon::new(CatalogIcon::Megaphone))
+                    .small()
+                    // A child rather than `icon`, which the button sizes to
+                    // its own size.
+                    .child(Icon::new(CatalogIcon::Megaphone).size_4())
+                    .size_6()
+                    .px_0()
                     .selected(self.enabled)
                     .accessibility_label(label)
                     .tooltip(t!("workspace.broadcast.title"))
@@ -82,7 +92,8 @@ pub(super) struct WorkspaceDockSkin {
     // The center's bars: always tabs, so a lone tab looks selected as it
     // does among others, while the sidebars keep their plain title. The
     // leading one adds the broadcast control. Center bars hide the built-in
-    // sidebar toggle, which the sidebar's footer provides.
+    // sidebar toggle: the title bar's list buttons show and hide the
+    // sidebar.
     center_skin: Rc<DockSkin>,
     /// The center's tab groups, which the workspace keeps in step with the
     /// layout (`set_center_groups`).
@@ -191,6 +202,19 @@ impl DockAreaRenderer for WorkspaceDockSkin {
         self.skin.split_frame(node, axis, window, cx)
     }
 
+    fn render_split_handle(
+        &self,
+        handle: &ResizeHandleContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.skin.render_split_handle(handle, window, cx)
+    }
+
+    fn closed_dock_extent(&self, placement: DockPlacement) -> Pixels {
+        self.skin.closed_dock_extent(placement)
+    }
+
     fn center_frame(&self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
         self.skin
             .center_frame(window, cx)
@@ -233,10 +257,6 @@ impl DockAreaRenderer for WorkspaceDockSkin {
             target: self.target.clone(),
         })
     }
-
-    fn tiles_renderer(&self) -> Rc<dyn TilesRenderer> {
-        self.skin.tiles_renderer()
-    }
 }
 
 /// A center tab bar, in a column as base lays the bars out, that a mouse
@@ -249,7 +269,7 @@ impl DockAreaRenderer for WorkspaceDockSkin {
 /// trackpad swipes sideways itself.
 fn wheel_scrolls_tabs(tabs: AnyElement) -> Div {
     v_flex()
-        .on_scroll_wheel(|event, window, cx| {
+        .on_scroll(|event, window, cx| {
             let ScrollDelta::Lines(lines) = event.delta else {
                 return;
             };
@@ -257,7 +277,7 @@ fn wheel_scrolls_tabs(tabs: AnyElement) -> Div {
                 return;
             }
             cx.stop_propagation();
-            let sideways = ScrollWheelEvent {
+            let sideways = ScrollEvent {
                 delta: ScrollDelta::Lines(point(lines.y, 0.)),
                 ..event.clone()
             };
@@ -277,6 +297,25 @@ struct WorkspaceTabBar {
     broadcast: Rc<Cell<TabBarControls>>,
     terminal_panes: Rc<RefCell<HashMap<EntityId, WeakEntity<TerminalPanes>>>>,
     target: FocusHandle,
+}
+
+impl WorkspaceTabBar {
+    /// A center group's bar. Its tabs' controls list the ones that do not
+    /// fit (#210), so they learn first which tabs share the bar.
+    fn center_tabs(
+        &self,
+        group: &TabGroupContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let panels: Vec<PanelId> = group
+            .panels()
+            .iter()
+            .map(|panel| panel.panel_id(cx))
+            .collect();
+        TabStrip::set_group(&panels, cx);
+        self.center_skin.render_tab_bar(group, window, cx)
+    }
 }
 
 impl TabGroupRenderer for WorkspaceTabBar {
@@ -306,13 +345,12 @@ impl TabGroupRenderer for WorkspaceTabBar {
         let state = self.broadcast.get();
         if state.node != Some(group.node()) {
             return if self.center_groups.borrow().contains(&group.node()) {
-                wheel_scrolls_tabs(self.center_skin.render_tab_bar(group, window, cx))
-                    .into_any_element()
+                wheel_scrolls_tabs(self.center_tabs(group, window, cx)).into_any_element()
             } else {
                 self.skin.render_tab_bar(group, window, cx)
             };
         }
-        let tabs = self.center_skin.render_tab_bar(group, window, cx);
+        let tabs = self.center_tabs(group, window, cx);
         h_flex()
             .w_full()
             .bg(cx.theme().tokens.tab_bar)

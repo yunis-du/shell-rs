@@ -308,7 +308,19 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (public, secret) = (dir.path().join("key.pub"), dir.path().join("key.sec"));
         let forks = crate::testing::no_forks();
-        let generated = std::process::Command::new("minisign")
+        // Minisign 2 defaults to SLH-DSA. The update key format is Ed25519.
+        let mut generator = std::process::Command::new("minisign");
+        let help = std::process::Command::new("minisign")
+            .arg("-h")
+            .output()
+            .unwrap();
+        if [&help.stdout, &help.stderr]
+            .iter()
+            .any(|bytes| String::from_utf8_lossy(bytes).contains("Ed25519 key instead"))
+        {
+            generator.arg("-E");
+        }
+        let generated = generator
             .args(["-G", "-W", "-p"])
             .arg(&public)
             .arg("-s")
@@ -328,6 +340,9 @@ pub(crate) mod tests {
             "ShellRS-0.2.0-windows-x86_64-setup.exe",
             "ShellRS-0.2.0-windows-x86_64-portable.zip",
             "ShellRS-0.2.0-linux-x86_64.AppImage",
+            "ShellRS-0.2.0-linux-aarch64.AppImage",
+            "ShellRS-0.2.0-linux-x86_64-portable.tar.gz",
+            "ShellRS-0.2.0-linux-aarch64-portable.tar.gz",
         ] {
             std::fs::write(dist.join(name), name).unwrap();
         }
@@ -383,11 +398,43 @@ pub(crate) mod tests {
             ),
             Err(UpdateError::Corrupt)
         );
-        let package = dist.join("ShellRS-0.2.0-linux-x86_64.AppImage");
-        assert_eq!(
-            verify_file(&package, &manifest.assets["linux-x86_64"]),
-            Ok(())
-        );
+        // Linux has one AppImage and one portable tar.gz per architecture,
+        // and each is its own download for a person installing by hand.
+        for arch in ["x86_64", "aarch64"] {
+            for (key, name) in [
+                (
+                    format!("linux-{arch}"),
+                    format!("ShellRS-0.2.0-linux-{arch}.AppImage"),
+                ),
+                (
+                    format!("linux-{arch}-portable"),
+                    format!("ShellRS-0.2.0-linux-{arch}-portable.tar.gz"),
+                ),
+            ] {
+                assert_eq!(
+                    verify_file(&dist.join(&name), &manifest.assets[&key]),
+                    Ok(())
+                );
+                assert_eq!(manifest.installers[&key], format!("{base}/{name}"));
+            }
+        }
+        for (file, key) in [
+            ("ShellRS-0.2.0-linux-x86_64.AppImage", "linux-aarch64"),
+            (
+                "ShellRS-0.2.0-linux-x86_64.AppImage",
+                "linux-x86_64-portable",
+            ),
+            (
+                "ShellRS-0.2.0-linux-x86_64-portable.tar.gz",
+                "linux-aarch64-portable",
+            ),
+        ] {
+            assert_eq!(
+                verify_file(&dist.join(file), &manifest.assets[key]),
+                Err(UpdateError::Corrupt),
+                "{file} as {key}"
+            );
+        }
         assert!(
             manifest.installers["windows-x86_64"].ends_with("windows-x86_64-setup.exe"),
             "{:?}",

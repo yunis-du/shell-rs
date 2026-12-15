@@ -1,7 +1,7 @@
 //! 设置 › 键盘快捷键, and the tab keys it lists.
 
-use gpui_kit::{Keystroke, point, px};
-use shellrs::app::{CenterTab, Shortcut};
+use gpui_kit::{point, px};
+use shellrs::app::{CenterTab, Shortcut, parse_keys, unparse_keys};
 use shellrs::terminal::RemoteTerminalId;
 
 use crate::support::*;
@@ -36,6 +36,10 @@ fn split_shortcuts_open_terminals_on_the_requested_side_and_follow_focus(cx: &mu
         window.click(("terminal-tab", INITIAL_WEB_TERMINAL), cx);
     });
     in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find(("terminal", INITIAL_WEB_TERMINAL)).focused(),
+            Some(true)
+        );
         window.press(default_keys("split-terminal-left"), cx);
     });
     in_frame(cx, handle, |window, cx| {
@@ -595,19 +599,31 @@ fn open_shortcuts(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
 
 /// Scroll the page down to the tab shortcuts, below the window's fold.
 fn scroll_to_tab_shortcuts(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
-    in_frame(cx, handle, |window, cx| {
-        let position = window.find("shortcut-keys-new-host").bounds().center();
-        window.dispatch_event(
-            gpui_kit::ScrollWheelEvent {
-                position,
-                delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-600.))),
-                modifiers: gpui_kit::Modifiers::default(),
-                touch_phase: gpui_kit::TouchPhase::Moved,
-            }
-            .to_platform_input(),
-            cx,
-        );
+    let position = in_frame(cx, handle, |window, _| {
+        window.find("shortcut-keys-new-host").bounds().center()
     });
+    for _ in 0..10 {
+        if in_frame(cx, handle, |window, _| {
+            window
+                .try_find("shortcut-keys-next-tab")
+                .is_some_and(|row| row.visible())
+        }) {
+            return;
+        }
+        in_frame(cx, handle, |window, cx| {
+            window.dispatch_event(
+                gpui_kit::ScrollEvent {
+                    position,
+                    delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-260.))),
+                    modifiers: gpui_kit::Modifiers::default(),
+                    touch_phase: gpui_kit::TouchPhase::Moved,
+                    source: gpui_kit::ScrollSource::Pointer,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+    }
 }
 
 fn overrides(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> serde_json::Value {
@@ -674,7 +690,7 @@ fn a_shortcut_takes_the_keys_pressed_for_it(cx: &mut TestAppContext) {
     in_frame(cx, handle, |window, _| {
         assert!(window.try_find("shortcut-recorder-next-tab").is_none());
     });
-    let pressed = Keystroke::parse(&primary("right")).unwrap().unparse();
+    let pressed = unparse_keys(&parse_keys(&primary("right")).unwrap());
     assert_eq!(
         overrides(&workspace, cx),
         serde_json::json!({ "next-tab": pressed })
@@ -872,4 +888,99 @@ fn the_zoom_keys_size_a_terminals_text_and_the_interface_elsewhere(cx: &mut Test
     assert_eq!(interface_size(cx), 15.);
     press(primary("-"), cx);
     assert_eq!(interface_size(cx), 13.);
+}
+
+/// The commands of a remote terminal's tab have keys, for the terminal in
+/// front (issue #137): 「文件」, 复制会话 and 打开 SFTP.
+#[gpui_kit::test]
+async fn a_remote_terminals_commands_have_keys(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    let press = |id: &str, cx: &mut TestAppContext| {
+        let keys = default_keys(id);
+        in_frame(cx, handle, |window, cx| window.press(keys, cx));
+    };
+    let sidebar = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, _| {
+            window
+                .try_find(("tool-sidebar", INITIAL_WEB_TERMINAL))
+                .is_some()
+        })
+    };
+    in_frame(cx, handle, |window, cx| {
+        window.click(("terminal-tab", INITIAL_WEB_TERMINAL), cx)
+    });
+    assert!(!sidebar(cx));
+
+    // 「文件」 beside it, and away again.
+    press("toggle-files", cx);
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(("tool-sidebar", INITIAL_WEB_TERMINAL))
+            .is_some_and(|sidebar| sidebar.visible())
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        let sidebar = window.within(("tool-sidebar", INITIAL_WEB_TERMINAL));
+        assert!(sidebar.try_find(("remote-pane", 1_u64)).is_some());
+    });
+    press("toggle-files", cx);
+    assert!(!sidebar(cx));
+
+    // A copy of the session, in a tab of its own.
+    press("duplicate-terminal", cx);
+    assert_eq!(active_tab(&workspace, cx), terminal(FIRST_NEW_TERMINAL));
+
+    // SFTP on its host.
+    press("open-sftp", cx);
+    assert!(matches!(
+        active_tab(&workspace, cx),
+        Some(CenterTab::Explorer(_))
+    ));
+}
+
+/// 重新连接 has a key too (issue #151): the remote terminal in front
+/// connects again, connected or not, and the key is not typed into it. A
+/// local terminal in front has nothing to reconnect.
+#[gpui_kit::test]
+async fn the_remote_terminal_in_front_reconnects_from_the_keyboard(cx: &mut TestAppContext) {
+    let (store, host) = one_host_store(AuthKind::Password);
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, workspace) = open_workspace_with_remote_factory(cx, store, factory.clone());
+    let id = RemoteTerminalId(1);
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within("host-tree")
+            .double_click(("host-row", host.0), cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        remote_lifecycle(&workspace, id, cx) == TerminalLifecycle::Running
+    })
+    .await;
+    assert_eq!(factory.starts(), 1);
+
+    // Pressed while typing in it, as after editing a profile there.
+    let keys = default_keys("reconnect-terminal");
+    in_frame(cx, handle, |window, cx| {
+        window.click(("terminal", id.0), cx);
+        window.press(keys, cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        factory.starts() == 2 && remote_lifecycle(&workspace, id, cx) == TerminalLifecycle::Running
+    })
+    .await;
+    assert_eq!(active_tab(&workspace, cx), terminal(id.0));
+    assert_eq!(factory.written_text(), "", "the key is not the shell's");
+
+    // A local terminal in front: nothing connects again.
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(NewLocalTerminal), cx)
+    });
+    assert!(matches!(
+        active_tab(&workspace, cx),
+        Some(CenterTab::LocalTerminal(_))
+    ));
+    in_frame(cx, handle, |window, cx| window.press(keys, cx));
+    cx.run_until_parked();
+    assert_eq!(factory.starts(), 2);
 }

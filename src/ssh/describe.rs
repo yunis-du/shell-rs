@@ -223,8 +223,18 @@ fn login_reason(causes: &[Cause<'_>]) -> String {
             // russh wraps the socket's own error rather than chaining it.
             Some(russh::Error::IO(io)) => return connect_error(io),
             Some(russh::Error::ConnectionTimeout) => return t!("ssh.error.timeout").into(),
-            Some(russh::Error::NoCommonAlgo { kind, theirs, .. }) => {
-                return no_common_algorithm(kind, &theirs.join(&*t!("common.list.separator")));
+            Some(error @ russh::Error::NoCommonAlgo { kind, theirs, .. }) => {
+                let theirs = theirs.join(&*t!("common.list.separator"));
+                return match kind {
+                    // Issue #4: what to turn on, said where it shows.
+                    _ if !crate::ssh::legacy_algorithms_would_help(error) => {
+                        no_common_algorithm(kind, &theirs)
+                    }
+                    russh::AlgorithmKind::Kex => {
+                        t!("ssh.error.legacy_only.kex", theirs = theirs).into()
+                    }
+                    _ => t!("ssh.error.legacy_only.cipher", theirs = theirs).into(),
+                };
             }
             _ => {}
         }
@@ -351,6 +361,25 @@ fn route(failure: &RouteFailure, rest: &[Cause<'_>]) -> String {
                 [] => String::new(),
             };
         }
+        RouteFailure::ProxyCommand => {
+            let reason = match rest {
+                [answer, under @ ..] => link(*answer, under),
+                [] => String::new(),
+            };
+            t!("ssh.proxy_command.start_failed", reason = reason)
+        }
+        // What the command said is the reason; what the SSH login made of
+        // its going away is not.
+        RouteFailure::ProxyCommandExited { code, output } => match (code, output.is_empty()) {
+            (Some(code), false) => t!("ssh.proxy_command.exited", code = code, output = output),
+            (Some(code), true) => t!("ssh.proxy_command.exited_silently", code = code),
+            (None, false) => t!("ssh.proxy_command.ended", output = output),
+            (None, true) => t!("ssh.proxy_command.ended_silently"),
+        },
+        RouteFailure::ProxyCommandUnsafe { token } => {
+            t!("ssh.proxy_command.unsafe", token = format!("%{token}"))
+        }
+        RouteFailure::ProxyCommandUnsupported => t!("ssh.proxy_command.unsupported"),
     }
     .into()
 }
@@ -456,6 +485,39 @@ fn proxy(error: &ProxyError) -> String {
     .into()
 }
 
+/// Why a live connection was lost, in words, from what its session ended
+/// with ([`super::why_lost`]): `None` when the server said goodbye.
+pub fn describe_lost(error: Option<&anyhow::Error>) -> String {
+    use std::io::ErrorKind;
+    let Some(error) = error else {
+        return t!("ssh.lost.closed_by_server").into();
+    };
+    for cause in error.chain() {
+        let io = match cause.downcast_ref::<russh::Error>() {
+            Some(russh::Error::KeepaliveTimeout | russh::Error::InactivityTimeout) => {
+                return t!("ssh.lost.no_answer").into();
+            }
+            // What russh says for a socket the server closed.
+            Some(russh::Error::Disconnect | russh::Error::HUP) => {
+                return t!("ssh.lost.closed_by_server").into();
+            }
+            // russh wraps the socket's own error rather than chaining it.
+            Some(russh::Error::IO(io)) => Some(io),
+            _ => cause.downcast_ref::<std::io::Error>(),
+        };
+        if let Some(io) = io {
+            return match io.kind() {
+                ErrorKind::UnexpectedEof => t!("ssh.lost.closed_by_server").into(),
+                ErrorKind::ConnectionReset => t!("ssh.lost.reset").into(),
+                ErrorKind::ConnectionAborted => t!("ssh.lost.aborted").into(),
+                ErrorKind::TimedOut => t!("ssh.error.timeout").into(),
+                _ => io_text(io),
+            };
+        }
+    }
+    describe_chain(error)
+}
+
 /// A channel on a live connection that failed, in words.
 pub fn describe_channel_error(error: &ChannelError) -> String {
     match error {
@@ -468,6 +530,7 @@ pub fn describe_channel_error(error: &ChannelError) -> String {
         ChannelError::ExecSendFailed => t!("ssh.exec.send_failed"),
         ChannelError::ExecRefused => t!("ssh.exec.refused"),
         ChannelError::ExecTimeout => t!("ssh.exec.timeout"),
+        ChannelError::ExecLost => t!("ssh.exec.lost"),
         ChannelError::SftpRefused => t!("ssh.terminal.sftp_refused"),
         ChannelError::SftpTimeout => t!("ssh.terminal.sftp_timeout"),
         ChannelError::ShellOnly => t!("ssh.terminal.shell_only"),
@@ -535,6 +598,39 @@ mod tests {
 
     fn reason(error: anyhow::Error) -> String {
         describe_login_error(&error)
+    }
+
+    #[test]
+    fn a_lost_connection_says_why_in_words() {
+        let lost = |error: anyhow::Error| describe_lost(Some(&error));
+        assert_eq!(describe_lost(None), "服务器关闭了连接");
+        assert_eq!(
+            lost(russh::Error::KeepaliveTimeout.into()),
+            "服务器长时间没有响应"
+        );
+        assert_eq!(lost(russh::Error::Disconnect.into()), "服务器关闭了连接");
+        assert_eq!(
+            lost(russh::Error::IO(Error::from(ErrorKind::UnexpectedEof)).into()),
+            "服务器关闭了连接"
+        );
+        assert_eq!(
+            lost(russh::Error::IO(Error::from(ErrorKind::ConnectionReset)).into()),
+            "连接被重置"
+        );
+        // How Windows says it gave the connection up.
+        assert_eq!(
+            lost(Error::from(ErrorKind::ConnectionAborted).into()),
+            "网络不通，本机中止了连接"
+        );
+        assert_eq!(
+            lost(russh::Error::IO(Error::from(ErrorKind::TimedOut)).into()),
+            "连接超时"
+        );
+        // Anything else in the system's own words.
+        assert_eq!(
+            lost(russh::Error::IO(Error::other("网卡没了")).into()),
+            "网卡没了"
+        );
     }
 
     #[test]
@@ -735,12 +831,12 @@ mod tests {
         let mac = anyhow::Error::from(russh::Error::NoCommonAlgo {
             kind: russh::AlgorithmKind::Mac,
             ours: vec!["hmac-sha2-256".into()],
-            theirs: vec!["hmac-sha1".into(), "hmac-md5".into()],
+            theirs: vec!["hmac-md5".into(), "umac-64@openssh.com".into()],
         });
         assert_eq!(
             reason(mac),
             "Couldn’t establish an SSH connection: no MAC algorithm in common with the \
-             server, which supports hmac-sha1, hmac-md5"
+             server, which supports hmac-md5, umac-64@openssh.com"
         );
     }
 
@@ -751,12 +847,46 @@ mod tests {
             russh::Error::NoCommonAlgo {
                 kind: russh::AlgorithmKind::Mac,
                 ours: vec!["hmac-sha2-256".into()],
-                theirs: vec!["hmac-sha1".into(), "hmac-md5".into()],
+                theirs: vec!["hmac-md5".into(), "umac-64@openssh.com".into()],
             },
         );
         assert_eq!(
             reason(mac),
-            "无法建立 SSH 连接：和服务器没有共同的消息校验（MAC）算法，服务器支持的是 hmac-sha1、hmac-md5"
+            "无法建立 SSH 连接：和服务器没有共同的消息校验（MAC）算法，服务器支持的是 hmac-md5、umac-64@openssh.com"
+        );
+    }
+
+    #[test]
+    fn a_server_of_old_algorithms_says_what_to_turn_on() {
+        let refused = |kind, theirs: &[&str]| {
+            wrap(
+                ConnectError::Handshake,
+                russh::Error::NoCommonAlgo {
+                    kind,
+                    ours: Vec::new(),
+                    theirs: theirs.iter().map(|name| name.to_string()).collect(),
+                },
+            )
+        };
+        // Issue #4.
+        assert_eq!(
+            reason(refused(russh::AlgorithmKind::Cipher, &["aes128-cbc"])),
+            "无法建立 SSH 连接：服务器只支持旧的加密算法 aes128-cbc，ShellRS 默认不用。\
+             可以为这台主机打开「允许旧算法」。"
+        );
+        assert_eq!(
+            reason(refused(
+                russh::AlgorithmKind::Kex,
+                &["diffie-hellman-group1-sha1", "diffie-hellman-group14-sha1"]
+            )),
+            "无法建立 SSH 连接：服务器只支持旧的密钥交换算法 \
+             diffie-hellman-group1-sha1、diffie-hellman-group14-sha1，ShellRS 默认不用。\
+             可以为这台主机打开「允许旧算法」。"
+        );
+        // Nothing ShellRS has, old or new.
+        assert_eq!(
+            reason(refused(russh::AlgorithmKind::Cipher, &["arcfour"])),
+            "无法建立 SSH 连接：和服务器没有共同的加密算法，服务器支持的是 arcfour"
         );
     }
 

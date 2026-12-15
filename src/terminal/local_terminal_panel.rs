@@ -15,23 +15,25 @@ use regex::Regex;
 
 use crate::app::{CatalogIcon, CenterTab, CloseScope, CloseTabs, RestartLocalTerminal};
 use crate::i18n::t;
-use crate::shared::{ClosableTabTitle, close_tab_items};
+use crate::shared::{ClosableTabTitle, close_tab_items, tab_bar_suffix};
 
 use super::{
     LocalTerminalId, SharedTerminalTransportFactory, TerminalEvent, TerminalLifecycle,
-    TerminalNotice, TerminalStatus, TerminalView, ZmodemDirection, ZmodemReply,
+    TerminalNotice, TerminalStatus, TerminalView, TransferDirection, ZmodemReply,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalTerminalPanelEvent {
     Input(LocalTerminalId, super::TerminalInputEvent),
+    /// The user copied from the terminal: how many characters.
+    Copied(usize),
     Activated(LocalTerminalId),
     Closed(LocalTerminalId),
     StatusChanged(LocalTerminalId),
     Notice(LocalTerminalId, TerminalNotice),
     /// `rz` or `sz` started (a shell of this computer can ssh on): the
     /// user chooses, and the answer goes to [`LocalTerminalPanel::zmodem_reply`].
-    ZmodemAsk(LocalTerminalId, ZmodemDirection),
+    ZmodemAsk(LocalTerminalId, TransferDirection),
     /// The shell is in another folder now.
     WorkingDirectory(LocalTerminalId, std::path::PathBuf),
 }
@@ -52,6 +54,7 @@ pub struct LocalTerminalPanel {
     id: LocalTerminalId,
     /// Its name in 项目, for a terminal kept there.
     name: Option<SavedName>,
+    directory: Option<std::path::PathBuf>,
     terminal: Entity<TerminalView>,
     tab_group: Option<WeakEntity<TabGroup>>,
     split_focus: Option<FocusHandle>,
@@ -85,9 +88,12 @@ impl LocalTerminalPanel {
             }),
             cx.subscribe(
                 &terminal,
-                move |_, _, event: &TerminalEvent, cx| match event {
+                move |this, _, event: &TerminalEvent, cx| match event {
                     TerminalEvent::Input(input) => {
                         cx.emit(LocalTerminalPanelEvent::Input(id, input.clone()));
+                    }
+                    TerminalEvent::Copied(count) => {
+                        cx.emit(LocalTerminalPanelEvent::Copied(*count));
                     }
                     TerminalEvent::Notice(notice) => {
                         cx.emit(LocalTerminalPanelEvent::Notice(id, notice.clone()));
@@ -96,6 +102,7 @@ impl LocalTerminalPanel {
                         cx.emit(LocalTerminalPanelEvent::ZmodemAsk(id, *direction));
                     }
                     TerminalEvent::WorkingDirectory(folder) => {
+                        this.directory = Some(folder.clone());
                         cx.emit(LocalTerminalPanelEvent::WorkingDirectory(
                             id,
                             folder.clone(),
@@ -110,6 +117,7 @@ impl LocalTerminalPanel {
             id,
             name,
             terminal,
+            directory: None,
             tab_group: None,
             split_focus: None,
             moving_to_split: false,
@@ -124,6 +132,10 @@ impl LocalTerminalPanel {
         self.name
             .as_ref()
             .map_or_else(|| default_title(self.id), |name| name.name.clone())
+    }
+
+    pub fn directory(&self) -> Option<&std::path::Path> {
+        self.directory.as_deref()
     }
 
     pub fn tab_group(&self) -> Option<WeakEntity<TabGroup>> {
@@ -271,7 +283,7 @@ impl Panel for LocalTerminalPanel {
             mark,
             self.display_title(cx),
         )
-        .terminal_pane_target(CenterTab::LocalTerminal(id))
+        .terminal_pane_target(CenterTab::LocalTerminal(id), self.focus_handle(cx))
         .closable(
             ("close-local-terminal", self.id.0),
             Box::new(CloseTabs {
@@ -279,19 +291,14 @@ impl Panel for LocalTerminalPanel {
                 scope: CloseScope::This,
             }),
         )
+        .listed(CenterTab::LocalTerminal(id), panel)
         .context_menu(move |menu, _, cx| tab_menu(menu, id, group.clone(), panel, cx))
     }
 
-    fn toolbar_buttons(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<Vec<Button>> {
-        let id = self.id;
-        Some(vec![
-            Button::new(("restart-local-terminal-toolbar", id.0))
-                .icon(Icon::new(CatalogIcon::RefreshCw))
-                .tooltip(t!("terminal.local.restart"))
-                .on_click(move |_, window, cx| {
-                    window.dispatch_action(Box::new(RestartLocalTerminal(id)), cx)
-                }),
-        ])
+    /// The list of the tabs that do not fit, when some do not. 重新启动 is
+    /// in the tab's menu, not here, where it took room.
+    fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        tab_bar_suffix(cx.entity_id(), self.focus_handle(cx), None, cx)
     }
 
     fn dropdown_menu(

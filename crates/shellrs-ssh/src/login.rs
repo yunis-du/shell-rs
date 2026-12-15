@@ -48,8 +48,29 @@ pub struct HostLogin {
     /// channel of its own for the system probe or the commands run beside
     /// the shell. A bastion host that opened ShellRS with a link serves one
     /// session per connection and ends it when another channel comes and
-    /// goes, as Xshell and OpenSSH never make it do.
+    /// goes, as Xshell and OpenSSH never make it do; and a host set to it
+    /// (a switch or firewall that hangs or hangs up on another channel).
     pub shell_only: bool,
+    /// The one-time codes the host fills in when the server asks for one.
+    /// Boxed: few hosts have them, and logins are copied about.
+    pub totp: Option<Box<TotpLogin>>,
+    /// Also offer the server the old ciphers and key exchanges OpenSSH has
+    /// dropped, last, for a server that has nothing newer (issue #4). One
+    /// that has still agrees on a newer one ([`crate::algorithms`]).
+    pub legacy_algorithms: bool,
+}
+
+/// A host that answers the server's one-time code questions itself, with
+/// the current code of its saved secret (RFC 6238: six digits, every 30
+/// seconds).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TotpLogin {
+    /// What a question says when it asks for the code, matched without
+    /// regard to case; `None` for the usual wordings
+    /// ([`crate::totp::prompt_matches`]).
+    pub prompt: Option<String>,
+    /// Where the secret is saved.
+    pub secret: SecretRef,
 }
 
 impl HostLogin {
@@ -72,6 +93,8 @@ impl HostLogin {
             key_path: None,
             route: LoginRoute::Direct,
             shell_only: false,
+            totp: None,
+            legacy_algorithms: false,
         }
     }
 
@@ -92,10 +115,14 @@ impl HostLogin {
 pub enum LoginRoute {
     #[default]
     Direct,
-    /// Through these hosts, in order. Each of them is reached through the
-    /// one before it, whatever its own route says.
+    /// Through these hosts, in order. The first jump host may carry its own
+    /// `Proxy` or `ProxyCommand` route; each later hop is reached through the
+    /// one before it.
     Jump(Vec<JumpLogin>),
     Proxy(ProxyLogin),
+    /// Through a `ProxyCommand`: an external process whose stdin and stdout
+    /// carry the connection's bytes.
+    ProxyCommand(ProxyCommandLogin),
 }
 
 impl LoginRoute {
@@ -174,6 +201,16 @@ pub struct ProxyLogin {
     pub host: String,
     pub port: u16,
     pub user: Option<String>,
+}
+
+/// A host reached through an external command whose stdin and stdout carry
+/// the SSH bytes, OpenSSH's `ProxyCommand`: `ncat`, `cloudflared access
+/// ssh`, `tailcat ssh`, and so on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyCommandLogin {
+    /// The command line as the user wrote it, with `%h`, `%p` and `%r` to
+    /// be expanded for the host being reached.
+    pub command: String,
 }
 
 impl ProxyLogin {

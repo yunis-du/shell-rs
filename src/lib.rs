@@ -10,6 +10,7 @@
 
 pub mod app;
 pub mod app_lock;
+pub mod assistant;
 pub mod cli;
 pub mod connection;
 pub mod credential;
@@ -24,8 +25,10 @@ pub mod i18n;
 pub mod kubernetes;
 pub mod monitor;
 pub mod netstat;
+pub mod network;
 pub mod processes;
 pub mod project;
+pub mod promotion;
 pub mod secrets;
 pub mod serial;
 pub mod services;
@@ -34,6 +37,7 @@ pub mod sftp;
 pub mod shared;
 pub mod snippets;
 pub mod ssh;
+pub mod status;
 pub mod sync;
 pub mod telnet;
 pub mod terminal;

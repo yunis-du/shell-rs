@@ -3,11 +3,12 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::Result;
 use async_channel::Sender;
+use futures::future::BoxFuture;
 use tokio::sync::oneshot;
 
 use super::{LocalLaunch, LocalShell, TerminalSize};
 use crate::connection::Latency;
-use crate::connection::{ConnectionPrompt, ConnectionPromptReply};
+use crate::connection::{ConnectionPrompt, ConnectionPromptReply, LogEntry, RememberedSecrets};
 use crate::host::{HostConnection, HostLogin, HostOs, SerialLine, TelnetLogin};
 
 /// Commands accepted by every terminal byte-stream transport.
@@ -27,6 +28,11 @@ pub enum TerminalTransportCommand {
     /// Open an SFTP channel beside the shell, for the right sidebar's
     /// 文件. Dropped like `Exec` by a transport without a connection.
     OpenSftp(SftpChannelRequest),
+    /// Start a command beside the shell and hand back its channel, for the
+    /// AI assistant: a command that runs for minutes is read where the
+    /// asker reads it, not in the line the sidebar's tools wait in. Dropped
+    /// like `Exec` by a transport without a connection.
+    OpenExec(ExecChannelRequest),
     /// 发送 Break: a serial transport holds its line in the break condition
     /// for a moment, a Telnet one sends Telnet's break (which a console
     /// server passes on to its line). SSH has none and drops it.
@@ -34,8 +40,13 @@ pub enum TerminalTransportCommand {
     Shutdown,
 }
 
-/// What a command run beside the shell printed, or why it did not run.
+/// What a command run beside the shell printed, as text (anything not
+/// UTF-8 replaced), or why it did not run.
 pub type ExecResult = Result<String, String>;
+
+/// What a command run beside the shell printed, its bytes as they came, or
+/// why it did not run: the answer to an [`ExecRequest`].
+pub type ExecOutput = Result<Vec<u8>, String>;
 
 /// A command to run beside the shell, on the terminal's own SSH connection:
 /// how the right sidebar's tools read the host, with no login of their own.
@@ -46,10 +57,63 @@ pub type ExecResult = Result<String, String>;
 /// drops the request, which the asker sees as the reply channel closing.
 pub struct ExecRequest {
     pub command: String,
-    pub reply: mpsc::Sender<ExecResult>,
+    pub reply: mpsc::Sender<ExecOutput>,
 }
 
-pub use crate::ssh::{ChannelStream, SftpChannel};
+pub use crate::ssh::{ChannelStream, ExecEnd, ExecLimits, ExecOutcome, KeptBytes, SftpChannel};
+
+/// How a [`BackgroundCommand`] is read: until it ends, or until the future
+/// it is given completes, which stops it.
+type FinishCommand = Box<
+    dyn FnOnce(
+            ExecLimits,
+            BoxFuture<'static, ()>,
+        ) -> BoxFuture<'static, Result<ExecOutcome, String>>
+        + Send,
+>;
+
+/// A command started beside the shell, its output not read yet. Its
+/// standard output and error come apart, with how it ended; why it failed
+/// is in words.
+pub struct BackgroundCommand(FinishCommand);
+
+impl BackgroundCommand {
+    /// A command whose output and end `finish` gives: an SSH channel's, or
+    /// a test's.
+    pub fn new(
+        finish: impl FnOnce(
+            ExecLimits,
+            BoxFuture<'static, ()>,
+        ) -> BoxFuture<'static, Result<ExecOutcome, String>>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self(Box::new(finish))
+    }
+
+    /// Read the command's output until it ends, or until `stop` completes,
+    /// which stops it. On any runtime.
+    pub async fn finish(
+        self,
+        limits: ExecLimits,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<ExecOutcome, String> {
+        (self.0)(limits, Box::pin(stop)).await
+    }
+}
+
+impl std::fmt::Debug for BackgroundCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("BackgroundCommand")
+    }
+}
+
+/// Answered once on `reply` with the started command, or with why it could
+/// not start; dropped, which closes the answer, as an SFTP request is.
+pub struct ExecChannelRequest {
+    pub command: String,
+    pub reply: oneshot::Sender<Result<BackgroundCommand, String>>,
+}
 
 /// Answered once on `reply` with the channel, or with why the server or the
 /// terminal would not open it. A request sent while the terminal logs in
@@ -91,6 +155,27 @@ impl TerminalChannels {
         }
         answer
     }
+
+    /// Start `command` beside the shell. The answer closes without a value
+    /// when there is no connection to start it on.
+    pub fn open_exec(
+        &self,
+        command: String,
+    ) -> oneshot::Receiver<Result<BackgroundCommand, String>> {
+        let (reply, answer) = oneshot::channel();
+        if let Some(commands) = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            let _ = commands.send(TerminalTransportCommand::OpenExec(ExecChannelRequest {
+                command,
+                reply,
+            }));
+        }
+        answer
+    }
 }
 
 impl std::fmt::Debug for TerminalTransportCommand {
@@ -112,6 +197,10 @@ impl std::fmt::Debug for TerminalTransportCommand {
                 .field(&request.command.len())
                 .finish(),
             Self::OpenSftp(_) => formatter.write_str("OpenSftp"),
+            Self::OpenExec(request) => formatter
+                .debug_tuple("OpenExec")
+                .field(&request.command.len())
+                .finish(),
             Self::SendBreak => formatter.write_str("SendBreak"),
             Self::Shutdown => formatter.write_str("Shutdown"),
         }
@@ -124,6 +213,10 @@ pub enum TerminalTransportEvent {
     Started,
     Output(Vec<u8>),
     Prompt(ConnectionPrompt),
+    /// What happened on the way to the host: the server's banner, which
+    /// the terminal shows (issue #212), and the steps of the login. Only
+    /// an SSH transport sends it.
+    Log(LogEntry),
     /// What the transport found running on the host. Sent once per successful
     /// connection, after the shell is up.
     HostOsDetected(HostOs),
@@ -141,7 +234,14 @@ pub enum TerminalTransportEvent {
         code: u32,
         signal: Option<String>,
     },
+    /// The connection went away while the shell ran, and why, in words;
+    /// the last event.
+    Lost(String),
     Failed(String),
+    /// The server has nothing newer than the old algorithms the login did
+    /// not offer, which allowed would get past it (issue #4). Sent just
+    /// before the `Failed` that says so.
+    NeedsLegacyAlgorithms,
 }
 
 /// One running transport. Implementations may block because ShellRS always
@@ -158,13 +258,32 @@ pub trait TerminalTransport: Send + 'static {
 /// Creates a fresh one-shot transport for initial launch and restart.
 pub trait TerminalTransportFactory: Send + Sync + 'static {
     fn create(&self) -> Box<dyn TerminalTransport>;
+
+    /// What each connection types once its shell is up, a line at a time
+    /// (see [`super::typing_on_login`]); nothing for most.
+    fn login_commands(&self) -> &[String] {
+        &[]
+    }
+
+    /// What the terminal reads and types in (see [`super::in_charset`]);
+    /// UTF-8 for most.
+    fn charset(&self) -> crate::host::Charset {
+        crate::host::Charset::Utf8
+    }
 }
 
 /// Creates a fresh remote factory from the latest saved login of a host.
 /// Keeping this boundary at the workspace makes reconnects pick up edits
 /// immediately and lets UI tests inject a deterministic fake.
 pub trait RemoteTerminalTransportProvider: Send + Sync + 'static {
-    fn factory_for(&self, login: &HostLogin) -> SharedTerminalTransportFactory;
+    /// `remembered` is the tab's: what the user typed for its connections
+    /// and the server took, read before the saved secrets and kept there
+    /// as more is (issue #156).
+    fn factory_for(
+        &self,
+        login: &HostLogin,
+        remembered: &RememberedSecrets,
+    ) -> SharedTerminalTransportFactory;
 }
 
 pub type SharedRemoteTerminalTransportProvider = Arc<dyn RemoteTerminalTransportProvider>;
@@ -197,9 +316,15 @@ pub struct HostTerminalTransports {
 }
 
 impl HostTerminalTransports {
-    pub fn factory_for(&self, connection: &HostConnection) -> SharedTerminalTransportFactory {
+    /// The factory of a terminal connecting as `connection`; `remembered`
+    /// is the tab's, which only SSH asks of the user and keeps.
+    pub fn factory_for(
+        &self,
+        connection: &HostConnection,
+        remembered: &RememberedSecrets,
+    ) -> SharedTerminalTransportFactory {
         match connection {
-            HostConnection::Ssh(login) => self.ssh.factory_for(login),
+            HostConnection::Ssh(login) => self.ssh.factory_for(login, remembered),
             HostConnection::Telnet(login) => self.telnet.factory_for(login),
             HostConnection::Serial(line) => self.serial.factory_for(line),
         }
@@ -340,7 +465,7 @@ impl FixedRemoteTerminalTransportProvider {
 }
 
 impl RemoteTerminalTransportProvider for FixedRemoteTerminalTransportProvider {
-    fn factory_for(&self, _: &HostLogin) -> SharedTerminalTransportFactory {
+    fn factory_for(&self, _: &HostLogin, _: &RememberedSecrets) -> SharedTerminalTransportFactory {
         self.factory.clone()
     }
 }

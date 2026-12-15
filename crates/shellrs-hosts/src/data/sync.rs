@@ -33,11 +33,12 @@ use super::{BookmarkMeta, Failure, HostData, SecretError};
 use crate::private_key::{read_small, write_key_file};
 use crate::secrets::{SecretRef, SecretStore};
 use crate::{
-    AuthKind, BookmarkSide, Credential, CredentialDraft, CredentialId, CredentialKind,
-    ForwardDraft, ForwardEndpoint, ForwardId, ForwardKind, ForwardRule, GroupDraft, GroupId, Host,
-    HostDraft, HostGroup, HostId, Protocol, ProxyKind, ProxySettings, PublicId, Route, Snippet,
-    SnippetCategory, SnippetCategoryDraft, SnippetCategoryId, SnippetDraft, SnippetId,
-    SnippetScope, TelnetSettings,
+    AiProtocol, AiProvider, AiProviderDraft, AiProviderId, AuthKind, Backspace, BookmarkSide,
+    Charset, Credential, CredentialDraft, CredentialId, CredentialKind, ForwardDraft,
+    ForwardEndpoint, ForwardId, ForwardKind, ForwardRule, GroupDraft, GroupId, Host, HostDraft,
+    HostGroup, HostId, LoginRule, Protocol, ProxyCommandSettings, ProxyKind, ProxySettings,
+    PublicId, Route, SendDelay, Snippet, SnippetCategory, SnippetCategoryDraft, SnippetCategoryId,
+    SnippetDraft, SnippetId, SnippetScope, TelnetSettings, TotpSettings,
 };
 
 /// What one round of sync takes from the store, on the UI thread.
@@ -181,6 +182,9 @@ pub fn read_secrets(
             (Kind::SecretCredential, _) => Some(RecordData::CredentialPassword(value)),
             (Kind::SecretPassphrase, _) => Some(RecordData::Passphrase(value)),
             (Kind::SecretPrivateKey, _) => Some(RecordData::PrivateKey(value)),
+            (Kind::SecretTotp, _) => Some(RecordData::Totp(value)),
+            (Kind::SecretLoginRule, _) => Some(RecordData::LoginRulePassword(value)),
+            (Kind::SecretAiKey, _) => Some(RecordData::AiKey(value)),
             _ => None,
         };
         if let Some(data) = data {
@@ -350,6 +354,8 @@ enum Write {
     DeleteCategory(SnippetCategoryId),
     Snippet(SnippetId, bool),
     DeleteSnippet(SnippetId),
+    AiProvider(AiProviderId, bool),
+    DeleteAiProvider(AiProviderId),
 }
 
 /// Memory as it was before a round was applied, to go back to.
@@ -360,11 +366,12 @@ struct Saved {
     forwards: Vec<ForwardRule>,
     snippets: Vec<Snippet>,
     snippet_categories: Vec<SnippetCategory>,
+    ai_providers: Vec<AiProvider>,
     bookmarks: HashMap<(HostId, BookmarkSide), Vec<String>>,
     bookmark_meta: HashMap<(HostId, BookmarkSide, String), BookmarkMeta>,
     recent: Vec<HostId>,
     sync_pending: BTreeSet<RecordKey>,
-    next: [u64; 6],
+    next: [u64; 7],
 }
 
 /// Which internal record each global id is, the new ones included.
@@ -376,6 +383,7 @@ struct Ids {
     forwards: HashMap<String, ForwardId>,
     categories: HashMap<String, SnippetCategoryId>,
     snippets: HashMap<String, SnippetId>,
+    ai_providers: HashMap<String, AiProviderId>,
 }
 
 impl HostData {
@@ -417,17 +425,24 @@ impl HostData {
                 }),
                 _ => sync::Protocol::Ssh,
             };
-            let (auth, username, credential) = match host.credential.and_then(credential_id) {
-                Some(credential) => (sync::Auth::Credential, None, Some(credential)),
-                None => (
-                    match host.auth {
-                        AuthKind::Password => sync::Auth::Password,
-                        AuthKind::NoPassword => sync::Auth::NoPassword,
-                    },
-                    Some(host.user.to_string()),
-                    None,
-                ),
-            };
+            let (auth, username, credential, credential_username) =
+                match host.credential.and_then(credential_id) {
+                    Some(credential) => (
+                        sync::Auth::Credential,
+                        None,
+                        Some(credential),
+                        (!host.user_from_credential).then(|| host.user.to_string()),
+                    ),
+                    None => (
+                        match host.auth {
+                            AuthKind::Password => sync::Auth::Password,
+                            AuthKind::NoPassword => sync::Auth::NoPassword,
+                        },
+                        Some(host.user.to_string()),
+                        None,
+                        None,
+                    ),
+                };
             let route = match &host.route {
                 Route::Direct => sync::Route::Direct,
                 Route::Jump(hops) => {
@@ -442,6 +457,7 @@ impl HostData {
                     port: proxy.port,
                     username: proxy.user.as_ref().map(ToString::to_string),
                 }),
+                Route::ProxyCommand(proxy) => sync::Route::ProxyCommand(proxy.command.to_string()),
             };
             records.push(LocalRecord {
                 id: host.public_id.to_string(),
@@ -455,8 +471,58 @@ impl HostData {
                     auth,
                     username,
                     credential,
+                    credential_username,
                     route,
                     notes: host.notes.to_string(),
+                    totp: host
+                        .totp
+                        .as_ref()
+                        .filter(|_| host.is_ssh())
+                        .map(|totp| sync::TotpData {
+                            prompt: totp.prompt.as_ref().map(ToString::to_string),
+                        }),
+                    login_commands: if host.is_ssh() {
+                        host.login_commands.to_string()
+                    } else {
+                        String::new()
+                    },
+                    legacy_algorithms: host.legacy_algorithms && host.is_ssh(),
+                    login_rules: if host.protocol.is_telnet() {
+                        host.login_rules
+                            .iter()
+                            .map(|rule| sync::LoginRuleData {
+                                id: rule.id.to_string(),
+                                expect: rule.expect.to_string(),
+                                send: if rule.hidden {
+                                    String::new()
+                                } else {
+                                    rule.send.to_string()
+                                },
+                                hidden: rule.hidden,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                    backspace: match host.backspace {
+                        Backspace::Delete => sync::Backspace::Delete,
+                        Backspace::ControlH => sync::Backspace::ControlH,
+                    },
+                    shell_only: host.shell_only && host.is_ssh(),
+                    line_delay_ms: host.send_delay.line_ms,
+                    character_delay_ms: host.send_delay.character_ms,
+                    history_file: host
+                        .history_file
+                        .as_ref()
+                        .filter(|_| host.is_ssh())
+                        .map(ToString::to_string),
+                    charset: match host.charset {
+                        Charset::Utf8 => sync::Charset::Utf8,
+                        Charset::Gbk => sync::Charset::Gbk,
+                        Charset::Big5 => sync::Charset::Big5,
+                        Charset::ShiftJis => sync::Charset::ShiftJis,
+                        Charset::EucJp => sync::Charset::EucJp,
+                    },
                 }),
                 edited_ms: host.edited_ms,
             });
@@ -546,6 +612,24 @@ impl HostData {
                 edited_ms: snippet.edited_ms,
             });
         }
+        for provider in &self.ai_providers {
+            records.push(LocalRecord {
+                id: provider.public_id.to_string(),
+                data: RecordData::AiProvider(sync::AiProviderData {
+                    name: provider.name.to_string(),
+                    protocol: match provider.protocol {
+                        AiProtocol::Anthropic => sync::AiProtocol::Anthropic,
+                        AiProtocol::OpenAi => sync::AiProtocol::OpenAi,
+                        AiProtocol::OpenAiResponses => sync::AiProtocol::OpenAiResponses,
+                    },
+                    base_url: provider.base_url.to_string(),
+                    models: provider.models.iter().map(ToString::to_string).collect(),
+                    sort_order: provider.sort_order,
+                    context_window: provider.context_window,
+                }),
+                edited_ms: provider.edited_ms,
+            });
+        }
         SyncExport {
             records,
             secrets: self.secret_sources(),
@@ -596,6 +680,23 @@ impl HostData {
                 let id = sync::endpoint_secret_id(&endpoint.user, &endpoint.host, endpoint.port);
                 add(kind, id, SecretPlace::Keychain(secret, Some(endpoint)));
             }
+            if host.totp.is_some() && host.is_ssh() {
+                add(
+                    Kind::SecretTotp,
+                    host.public_id.to_string(),
+                    SecretPlace::Keychain(host.totp_secret(), None),
+                );
+            }
+            for secret in host.hidden_rule_secrets() {
+                if let SecretRef::LoginRule { host, rule } = &secret {
+                    let id = sync::login_rule_secret_id(host, rule);
+                    add(
+                        Kind::SecretLoginRule,
+                        id,
+                        SecretPlace::Keychain(secret, None),
+                    );
+                }
+            }
         }
         for credential in &self.credentials {
             let id = credential.keychain_id.to_string();
@@ -619,6 +720,13 @@ impl HostData {
                 }
                 _ => {}
             }
+        }
+        for provider in &self.ai_providers {
+            add(
+                Kind::SecretAiKey,
+                provider.public_id.to_string(),
+                SecretPlace::Keychain(provider.key_secret(), None),
+            );
         }
         sources
     }
@@ -644,6 +752,14 @@ impl HostData {
             SecretRef::Credential { keychain_id } => {
                 vec![(Kind::SecretCredential, keychain_id.clone())]
             }
+            SecretRef::Totp { host } => vec![(Kind::SecretTotp, host.clone())],
+            SecretRef::LoginRule { host, rule } => {
+                vec![(
+                    Kind::SecretLoginRule,
+                    sync::login_rule_secret_id(host, rule),
+                )]
+            }
+            SecretRef::AiKey { provider } => vec![(Kind::SecretAiKey, provider.clone())],
             SecretRef::Passphrase { key_path } => self
                 .credentials
                 .iter()
@@ -747,6 +863,7 @@ impl HostData {
                 &mut passphrases,
             );
         }
+        self.sort_ai_providers();
         // A passphrase goes under its key's file: one the round brings, or
         // the one there. A credential with neither waits for its key.
         for (credential, passphrase) in passphrases {
@@ -841,6 +958,7 @@ impl HostData {
             forwards: self.forwards.clone(),
             snippets: self.snippets.clone(),
             snippet_categories: self.snippet_categories.clone(),
+            ai_providers: self.ai_providers.clone(),
             bookmarks: self.bookmarks.clone(),
             bookmark_meta: self.bookmark_meta.clone(),
             recent: self.recent.clone(),
@@ -852,6 +970,7 @@ impl HostData {
                 self.next_forward_id,
                 self.next_snippet_category_id,
                 self.next_snippet_id,
+                self.next_ai_provider_id,
             ],
         }
     }
@@ -863,6 +982,7 @@ impl HostData {
         self.forwards = saved.forwards;
         self.snippets = saved.snippets;
         self.snippet_categories = saved.snippet_categories;
+        self.ai_providers = saved.ai_providers;
         self.bookmarks = saved.bookmarks;
         self.bookmark_meta = saved.bookmark_meta;
         self.recent = saved.recent;
@@ -874,6 +994,7 @@ impl HostData {
             self.next_forward_id,
             self.next_snippet_category_id,
             self.next_snippet_id,
+            self.next_ai_provider_id,
         ] = saved.next;
     }
 
@@ -901,6 +1022,10 @@ impl HostData {
         }
         for snippet in &self.snippets {
             ids.snippets.insert(snippet.sync_id.to_string(), snippet.id);
+        }
+        for provider in &self.ai_providers {
+            ids.ai_providers
+                .insert(provider.public_id.to_string(), provider.id);
         }
         for change in changes {
             let sync::Change::Upsert { id, data } = change else {
@@ -933,6 +1058,11 @@ impl HostData {
                 RecordData::Snippet(_) if !ids.snippets.contains_key(&id) => {
                     ids.snippets.insert(id, SnippetId(self.next_snippet_id));
                     self.next_snippet_id += 1;
+                }
+                RecordData::AiProvider(_) if !ids.ai_providers.contains_key(&id) => {
+                    ids.ai_providers
+                        .insert(id, AiProviderId(self.next_ai_provider_id));
+                    self.next_ai_provider_id += 1;
                 }
                 _ => {}
             }
@@ -1025,9 +1155,9 @@ impl HostData {
                     Some(slot) => *slot = fresh,
                     None => self.credentials.push(fresh),
                 }
-                // The hosts using it keep a copy of its user name.
+                // The hosts using it as its user keep a copy of its user name.
                 for host in self.hosts.iter_mut().chain(&mut self.temporary) {
-                    if host.credential == Some(credential_id) {
+                    if host.credential == Some(credential_id) && host.user_from_credential {
                         host.user = user.clone();
                     }
                 }
@@ -1042,9 +1172,25 @@ impl HostData {
                     .as_ref()
                     .and_then(|id| ids.credentials.get(id))
                     .and_then(|id| self.credential(*id));
-                let user = match credential {
-                    Some(credential) => credential.user.clone(),
-                    None => data.username.clone().unwrap_or_default().into(),
+                // As the host form's, a user the same as the credential's is
+                // the credential's.
+                let (user, follows) = match credential {
+                    Some(credential) => match data
+                        .credential_username
+                        .as_deref()
+                        .filter(|user| *user != credential.user.as_ref())
+                    {
+                        Some(user) => (user.into(), false),
+                        None => (credential.user.clone(), true),
+                    },
+                    None => (
+                        data.username
+                            .clone()
+                            .or_else(|| data.credential_username.clone())
+                            .unwrap_or_default()
+                            .into(),
+                        false,
+                    ),
                 };
                 let auth = match data.auth {
                     sync::Auth::NoPassword => AuthKind::NoPassword,
@@ -1077,6 +1223,9 @@ impl HostData {
                         )
                         .with_user(proxy.username.clone().unwrap_or_default()),
                     ),
+                    sync::Route::ProxyCommand(command) => {
+                        Route::ProxyCommand(ProxyCommandSettings::new(command.as_str()))
+                    }
                 });
                 draft.credential = credential.map(|credential| credential.id);
                 if let sync::Protocol::Telnet(telnet) = &data.protocol {
@@ -1085,14 +1234,57 @@ impl HostData {
                         password_prompt: telnet.pass_prompt.clone().unwrap_or_default().into(),
                     });
                 }
+                draft.totp = data
+                    .totp
+                    .as_ref()
+                    .filter(|_| !draft.protocol.is_telnet())
+                    .map(|totp| TotpSettings {
+                        prompt: totp.prompt.clone().map(Into::into),
+                    });
+                if !draft.protocol.is_telnet() {
+                    draft.login_commands = data.login_commands.as_str().into();
+                    draft.legacy_algorithms = data.legacy_algorithms;
+                    draft.shell_only = data.shell_only;
+                } else {
+                    draft.login_rules = data
+                        .login_rules
+                        .iter()
+                        .map(|rule| LoginRule {
+                            id: rule.id.as_str().into(),
+                            expect: rule.expect.as_str().into(),
+                            send: rule.send.as_str().into(),
+                            hidden: rule.hidden,
+                        })
+                        .collect();
+                }
+                draft.backspace = match data.backspace {
+                    sync::Backspace::Delete => Backspace::Delete,
+                    sync::Backspace::ControlH => Backspace::ControlH,
+                };
+                draft.send_delay = SendDelay::new(data.line_delay_ms, data.character_delay_ms);
+                draft.charset = match data.charset {
+                    sync::Charset::Utf8 => Charset::Utf8,
+                    sync::Charset::Gbk => Charset::Gbk,
+                    sync::Charset::Big5 => Charset::Big5,
+                    sync::Charset::ShiftJis => Charset::ShiftJis,
+                    sync::Charset::EucJp => Charset::EucJp,
+                };
                 let mut fresh = Host::new(host_id, draft);
+                fresh.user_from_credential = follows;
                 fresh.public_id = PublicId::from_stored(id.to_owned());
                 fresh.sort_order = data.sort_order;
+                fresh.history_file = data
+                    .history_file
+                    .as_deref()
+                    .filter(|_| fresh.is_ssh())
+                    .map(Into::into);
                 let is_new = match self.hosts.iter_mut().find(|h| h.id == host_id) {
                     Some(old) => {
                         fresh.os = old.os;
                         fresh.sidebar_tool = old.sidebar_tool.take();
                         fresh.directory_follow = old.directory_follow;
+                        fresh.sync_browsing = old.sync_browsing;
+                        fresh.status_shown = old.status_shown;
                         fresh.edited_ms = old.edited_ms;
                         *old = fresh;
                         false
@@ -1244,6 +1436,57 @@ impl HostData {
                 SecretRef::credential(id),
                 Some(Zeroizing::new(value.expose().to_owned())),
             )),
+            RecordData::Totp(value) => work.keychain.push((
+                RecordKey::new(Kind::SecretTotp, id),
+                SecretRef::totp(id),
+                Some(Zeroizing::new(value.expose().to_owned())),
+            )),
+            RecordData::LoginRulePassword(value) => {
+                if let Some((host, rule)) = sync::login_rule_secret_owner(id) {
+                    work.keychain.push((
+                        RecordKey::new(Kind::SecretLoginRule, id),
+                        SecretRef::login_rule(host, rule),
+                        Some(Zeroizing::new(value.expose().to_owned())),
+                    ));
+                }
+            }
+            RecordData::AiKey(value) => work.keychain.push((
+                RecordKey::new(Kind::SecretAiKey, id),
+                SecretRef::ai_key(id),
+                Some(Zeroizing::new(value.expose().to_owned())),
+            )),
+            RecordData::AiProvider(data) => {
+                let Some(&provider_id) = ids.ai_providers.get(id) else {
+                    return;
+                };
+                let protocol = match data.protocol {
+                    sync::AiProtocol::Anthropic => AiProtocol::Anthropic,
+                    sync::AiProtocol::OpenAi => AiProtocol::OpenAi,
+                    sync::AiProtocol::OpenAiResponses => AiProtocol::OpenAiResponses,
+                };
+                let draft = AiProviderDraft::new(
+                    data.name.as_str(),
+                    protocol,
+                    data.base_url.as_str(),
+                    data.models.iter().map(String::as_str),
+                )
+                .with_context_window(data.context_window);
+                let mut fresh = AiProvider::new(provider_id, draft);
+                fresh.public_id = PublicId::from_stored(id.to_owned());
+                fresh.sort_order = data.sort_order;
+                let is_new = match self.ai_providers.iter_mut().find(|p| p.id == provider_id) {
+                    Some(old) => {
+                        fresh.edited_ms = old.edited_ms;
+                        *old = fresh;
+                        false
+                    }
+                    None => {
+                        self.ai_providers.push(fresh);
+                        true
+                    }
+                };
+                writes.push(Write::AiProvider(provider_id, is_new));
+            }
             RecordData::Passphrase(value) => passphrases.push((
                 PublicId::from_stored(id.to_owned()),
                 Zeroizing::new(value.expose().to_owned()),
@@ -1368,6 +1611,32 @@ impl HostData {
                 SecretRef::credential(id),
                 None,
             )),
+            Kind::SecretTotp => work.keychain.push((
+                RecordKey::new(Kind::SecretTotp, id),
+                SecretRef::totp(id),
+                None,
+            )),
+            Kind::SecretLoginRule => {
+                if let Some((host, rule)) = sync::login_rule_secret_owner(id) {
+                    work.keychain.push((
+                        RecordKey::new(Kind::SecretLoginRule, id),
+                        SecretRef::login_rule(host, rule),
+                        None,
+                    ));
+                }
+            }
+            Kind::SecretAiKey => work.keychain.push((
+                RecordKey::new(Kind::SecretAiKey, id),
+                SecretRef::ai_key(id),
+                None,
+            )),
+            Kind::AiProvider => {
+                if let Some(&provider_id) = ids.ai_providers.get(id) {
+                    self.ai_providers
+                        .retain(|provider| provider.id != provider_id);
+                    writes.push(Write::DeleteAiProvider(provider_id));
+                }
+            }
             Kind::SecretPassphrase | Kind::SecretPrivateKey => {
                 let Some(credential) = ids
                     .credentials
@@ -1489,6 +1758,12 @@ impl HostData {
                 None => Ok(()),
             },
             Write::DeleteSnippet(id) => db.remove_snippet(*id),
+            Write::AiProvider(id, new) => match self.ai_provider(*id) {
+                Some(provider) if *new => db.insert_ai_provider(provider),
+                Some(provider) => db.update_ai_provider(provider),
+                None => Ok(()),
+            },
+            Write::DeleteAiProvider(id) => db.remove_ai_provider(*id),
         }
     }
 }
@@ -1631,7 +1906,9 @@ mod tests {
                         }
                         RecordData::CredentialPassword(s)
                         | RecordData::Passphrase(s)
-                        | RecordData::PrivateKey(s) => s.expose().to_owned(),
+                        | RecordData::PrivateKey(s)
+                        | RecordData::Totp(s)
+                        | RecordData::LoginRulePassword(s) => s.expose().to_owned(),
                         other => format!("{other:?}"),
                     };
                     (format!("{}/{}", record.data.kind(), record.id), shown)
@@ -1845,6 +2122,417 @@ mod tests {
     }
 
     #[test]
+    fn a_host_logging_in_as_another_user_with_its_credential_syncs_so() {
+        let (vault, keys) = vault();
+        let mut a = Device::new('a');
+        let mut b = Device::new('b');
+        let key = a.store.insert_credential(CredentialDraft::new(
+            "deploy",
+            CredentialKind::Agent,
+            "deploy",
+        ));
+        let using = |name: &str, user: &str| {
+            HostDraft::new(name, "10.0.0.1", 22, user, AuthKind::Password, None)
+                .with_credential(key)
+        };
+        a.store.insert(using("web", "admin"));
+        a.store.insert(using("api", ""));
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        assert_eq!(b.held(), a.held());
+        let user = |store: &HostData, name: &str| {
+            let host = store.hosts().iter().find(|h| h.name == name).unwrap();
+            (host.user.to_string(), host.user_from_credential)
+        };
+        assert_eq!(user(&b.store, "web"), ("admin".into(), false));
+        assert_eq!(user(&b.store, "api"), ("deploy".into(), true));
+
+        // The credential's user changed on the other device moves the host
+        // that uses it as its user, and only that one.
+        let synced = b.store.credentials()[0].id;
+        let mut renamed = b.store.credential(synced).unwrap().draft();
+        renamed.user = "ops".into();
+        b.store.update_credential(synced, renamed);
+        b.sync(&vault, &keys);
+        a.sync(&vault, &keys);
+        assert_eq!(user(&a.store, "web"), ("admin".into(), false));
+        assert_eq!(user(&a.store, "api"), ("ops".into(), true));
+        assert_eq!(b.held(), a.held());
+        assert_eq!(a.sync(&vault, &keys), 0);
+        assert_eq!(b.sync(&vault, &keys), 0);
+    }
+
+    #[test]
+    fn a_host_allowing_old_algorithms_syncs() {
+        let (vault, keys) = vault();
+        let mut a = Device::new('a');
+        let mut b = Device::new('b');
+        let web = a.store.insert(
+            HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None)
+                .with_legacy_algorithms(true),
+        );
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        assert_eq!(b.held(), a.held());
+        let synced = &b.store.hosts()[0];
+        assert!(synced.legacy_algorithms);
+        let id = synced.id;
+        assert_eq!(a.sync(&vault, &keys), 0);
+        assert_eq!(b.sync(&vault, &keys), 0);
+
+        // Turned off on one, off on both.
+        let off = b
+            .store
+            .host(id)
+            .unwrap()
+            .draft()
+            .with_legacy_algorithms(false);
+        b.store.update(id, off);
+        b.sync(&vault, &keys);
+        a.sync(&vault, &keys);
+        assert!(!a.store.host(web).unwrap().legacy_algorithms);
+        assert_eq!(b.held(), a.held());
+    }
+
+    #[test]
+    fn a_host_s_login_commands_sync() {
+        let (vault, keys) = vault();
+        let mut a = Device::new('a');
+        let mut b = Device::new('b');
+        let web = a.store.insert(
+            HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None)
+                .with_login_commands("sudo -i\ncd /srv/app"),
+        );
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        assert_eq!(b.held(), a.held());
+        let synced = &b.store.hosts()[0];
+        assert_eq!(synced.login_commands.as_ref(), "sudo -i\ncd /srv/app");
+        let id = synced.id;
+        assert_eq!(a.sync(&vault, &keys), 0);
+        assert_eq!(b.sync(&vault, &keys), 0);
+
+        // Cleared on one, cleared on both.
+        let cleared = b.store.host(id).unwrap().draft().with_login_commands("");
+        b.store.update(id, cleared);
+        b.sync(&vault, &keys);
+        a.sync(&vault, &keys);
+        assert_eq!(a.store.host(web).unwrap().login_commands.as_ref(), "");
+        assert_eq!(b.held(), a.held());
+    }
+
+    #[test]
+    fn a_host_opening_its_shell_alone_syncs() {
+        let (vault, keys) = vault();
+        let mut a = Device::new('a');
+        let mut b = Device::new('b');
+        let switch = a.store.insert(
+            HostDraft::new("switch", "10.0.0.5", 22, "admin", AuthKind::Password, None)
+                .with_shell_only(true),
+        );
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        assert_eq!(b.held(), a.held());
+        let id = b.store.hosts()[0].id;
+        assert!(b.store.host(id).unwrap().shell_only);
+        let off = b.store.host(id).unwrap().draft().with_shell_only(false);
+        b.store.update(id, off);
+        b.sync(&vault, &keys);
+        a.sync(&vault, &keys);
+        assert!(!a.store.host(switch).unwrap().shell_only);
+        assert_eq!(b.held(), a.held());
+    }
+
+    #[test]
+    fn the_history_file_picked_for_a_host_syncs() {
+        let (vault, keys) = vault();
+        let mut a = Device::new('a');
+        let mut b = Device::new('b');
+        let web = a.store.insert(HostDraft::new(
+            "web",
+            "10.0.0.1",
+            22,
+            "root",
+            AuthKind::Password,
+            None,
+        ));
+        a.store
+            .set_host_history_file(web, Some("~/.zhistory".into()));
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        assert_eq!(b.held(), a.held());
+        let id = b.store.hosts()[0].id;
+        assert_eq!(
+            b.store.host(id).unwrap().history_file.as_deref(),
+            Some("~/.zhistory")
+        );
+        // Kept in the other device's database too.
+        let saved = b.store.database.as_ref().unwrap().load().unwrap();
+        assert_eq!(saved.hosts[0].history_file.as_deref(), Some("~/.zhistory"));
+        assert_eq!(a.sync(&vault, &keys), 0);
+        assert_eq!(b.sync(&vault, &keys), 0);
+
+        // Back to the one the app finds on one, on both.
+        b.store.set_host_history_file(id, None);
+        b.sync(&vault, &keys);
+        a.sync(&vault, &keys);
+        assert_eq!(a.store.host(web).unwrap().history_file, None);
+        assert_eq!(b.held(), a.held());
+    }
+
+    #[test]
+    fn a_telnet_host_s_login_rules_sync_with_what_they_hide() {
+        use crate::secrets::SecretStore as _;
+
+        let (vault, keys) = vault();
+        let mut a = Device::new('a');
+        let mut b = Device::new('b');
+        let enable = LoginRule::new("Switch>", "enable", false);
+        let password = LoginRule::new("Password:", "", true);
+        let switch = a.store.insert(
+            HostDraft::telnet("switch", "10.0.0.5", 23, None)
+                .with_login_rules(vec![enable.clone(), password.clone()])
+                .with_backspace(Backspace::ControlH)
+                .with_send_delay(SendDelay::new(200, 10))
+                .with_charset(Charset::Gbk),
+        );
+        let secret = a
+            .store
+            .host(switch)
+            .unwrap()
+            .login_rule_secret(&password.id);
+        a.store.save_secret(secret.clone(), Some("hunter2".into()));
+        run_secret_jobs(&mut a.store);
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        assert_eq!(b.held(), a.held());
+        let synced = &b.store.hosts()[0];
+        assert_eq!(synced.login_rules, [enable.clone(), password.clone()]);
+        assert_eq!(synced.backspace, Backspace::ControlH);
+        assert_eq!(synced.send_delay, SendDelay::new(200, 10));
+        assert_eq!(synced.charset, Charset::Gbk);
+        // The same host and rule, so the same entry.
+        assert_eq!(synced.login_rule_secret(&password.id), secret);
+        let id = synced.id;
+        assert_eq!(
+            b.secrets
+                .get(&secret)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("hunter2")
+        );
+        assert_eq!(a.sync(&vault, &keys), 0);
+        assert_eq!(b.sync(&vault, &keys), 0);
+
+        // The rule dropped on one, its secret goes on both.
+        let dropped = b
+            .store
+            .host(id)
+            .unwrap()
+            .draft()
+            .with_login_rules(vec![enable.clone()])
+            .with_backspace(Backspace::Delete)
+            .with_send_delay(SendDelay::default())
+            .with_charset(Charset::ShiftJis);
+        b.store.update(id, dropped);
+        run_secret_jobs(&mut b.store);
+        b.sync(&vault, &keys);
+        a.sync(&vault, &keys);
+        let host = a.store.host(switch).unwrap();
+        assert_eq!(host.login_rules, [enable]);
+        assert_eq!(host.backspace, Backspace::Delete);
+        assert_eq!(host.send_delay, SendDelay::default());
+        assert_eq!(host.charset, Charset::ShiftJis);
+        assert!(a.secrets.get(&secret).unwrap().is_none());
+        assert!(b.secrets.get(&secret).unwrap().is_none());
+        assert_eq!(b.held(), a.held());
+    }
+
+    #[test]
+    fn a_host_s_one_time_codes_sync_with_their_secret() {
+        use crate::secrets::SecretStore as _;
+
+        let (vault, keys) = vault();
+        let mut a = Device::new('a');
+        let mut b = Device::new('b');
+        let web = a.store.insert(
+            HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None).with_totp(
+                Some(TotpSettings {
+                    prompt: Some("OTP verification code".into()),
+                }),
+            ),
+        );
+        let secret = a.store.host(web).unwrap().totp_secret();
+        a.store
+            .save_secret(secret.clone(), Some("JBSWY3DPEHPK3PXP".into()));
+        run_secret_jobs(&mut a.store);
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        assert_eq!(b.held(), a.held());
+        let synced = &b.store.hosts()[0];
+        assert_eq!(
+            synced.totp,
+            Some(TotpSettings {
+                prompt: Some("OTP verification code".into()),
+            })
+        );
+        // The same host, so the same entry.
+        assert_eq!(synced.totp_secret(), secret);
+        let id = synced.id;
+        assert_eq!(
+            b.secrets
+                .get(&secret)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("JBSWY3DPEHPK3PXP")
+        );
+        assert_eq!(a.sync(&vault, &keys), 0);
+        assert_eq!(b.sync(&vault, &keys), 0);
+
+        // Turned off on one, the secret goes on both.
+        let off = b.store.host(id).unwrap().draft().with_totp(None);
+        b.store.update(id, off);
+        run_secret_jobs(&mut b.store);
+        b.sync(&vault, &keys);
+        a.sync(&vault, &keys);
+        assert_eq!(a.store.host(web).unwrap().totp, None);
+        assert!(a.secrets.get(&secret).unwrap().is_none());
+        assert!(b.secrets.get(&secret).unwrap().is_none());
+        assert_eq!(b.held(), a.held());
+
+        // On again, then the host deleted: the secret goes with it.
+        let on = a
+            .store
+            .host(web)
+            .unwrap()
+            .draft()
+            .with_totp(Some(TotpSettings::default()));
+        a.store.update(web, on);
+        a.store
+            .save_secret(secret.clone(), Some("JBSWY3DPEHPK3PXP".into()));
+        run_secret_jobs(&mut a.store);
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        assert!(b.secrets.get(&secret).unwrap().is_some());
+        b.store.remove(id);
+        run_secret_jobs(&mut b.store);
+        b.sync(&vault, &keys);
+        a.sync(&vault, &keys);
+        assert!(a.store.hosts().is_empty());
+        assert!(a.secrets.get(&secret).unwrap().is_none());
+        assert_eq!(b.held(), a.held());
+    }
+
+    /// A synced host's proxy command changed on one device: the change is
+    /// the newer, there and on the other. It once lost to the copy it was
+    /// written over, the field unknown to the merge.
+    #[test]
+    fn a_changed_proxy_command_syncs() {
+        use crate::ProxyCommandSettings;
+        let (vault, keys) = vault();
+        let mut a = Device::new('a');
+        let mut b = Device::new('b');
+        let mut draft = HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None);
+        draft.route = Route::ProxyCommand(ProxyCommandSettings::new("ssh -W %h:%p old"));
+        let web = a.store.insert(draft);
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        let mut edited = a.store.host(web).unwrap().draft();
+        edited.route = Route::ProxyCommand(ProxyCommandSettings::new("ssh -W %h:%p new"));
+        a.store.update(web, edited);
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        let new = Route::ProxyCommand(ProxyCommandSettings::new("ssh -W %h:%p new"));
+        assert_eq!(a.store.host(web).unwrap().route, new);
+        assert_eq!(b.store.hosts()[0].route, new);
+        assert_eq!(b.held(), a.held());
+    }
+
+    #[test]
+    fn model_services_sync_with_their_keys() {
+        use crate::secrets::SecretStore as _;
+        use crate::{AiProtocol, AiProviderDraft};
+
+        let (vault, keys) = vault();
+        let mut a = Device::new('a');
+        let mut b = Device::new('b');
+        let claude = a.store.insert_ai_provider(AiProviderDraft::new(
+            "Claude",
+            AiProtocol::Anthropic,
+            "https://api.anthropic.com",
+            ["claude-x", "claude-y"],
+        ));
+        let local = a.store.insert_ai_provider(AiProviderDraft::new(
+            "Ollama",
+            AiProtocol::OpenAiResponses,
+            "http://localhost:11434",
+            ["qwen"],
+        ));
+        let secret = a.store.ai_provider(claude).unwrap().key_secret();
+        a.store
+            .save_secret(secret.clone(), Some("sk-ant-test".into()));
+        run_secret_jobs(&mut a.store);
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        assert_eq!(b.held(), a.held());
+        let names: Vec<_> = b
+            .store
+            .ai_providers()
+            .iter()
+            .map(|p| p.name.to_string())
+            .collect();
+        assert_eq!(names, ["Claude", "Ollama"]);
+        assert_eq!(b.store.ai_providers()[0].models, ["claude-x", "claude-y"]);
+        assert_eq!(
+            b.store.ai_providers()[1].protocol,
+            AiProtocol::OpenAiResponses
+        );
+        assert_eq!(b.store.ai_providers()[0].key_secret(), secret);
+        assert_eq!(
+            b.secrets
+                .get(&secret)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("sk-ant-test")
+        );
+        assert_eq!(a.sync(&vault, &keys), 0);
+        assert_eq!(b.sync(&vault, &keys), 0);
+
+        // Moved and edited on one, so on the other.
+        let on_b = b.store.ai_providers()[1].id;
+        b.store.move_ai_provider(on_b, 0);
+        b.sync(&vault, &keys);
+        a.sync(&vault, &keys);
+        assert_eq!(a.store.ai_providers()[0].id, local);
+        assert_eq!(a.store.ai_provider(local).unwrap().context_window, None);
+        // Its 上下文大小 set on the other one, after the move it took in:
+        // the edit is the newer, and stays.
+        let draft = a.store.ai_provider(local).unwrap().draft();
+        a.store
+            .update_ai_provider(local, draft.with_context_window(Some(64_000)));
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        assert_eq!(
+            a.store.ai_provider(local).unwrap().context_window,
+            Some(64_000)
+        );
+        assert_eq!(b.store.ai_providers()[0].context_window, Some(64_000));
+
+        // Deleted on one, it goes with its key on both.
+        a.store.remove_ai_provider(claude);
+        run_secret_jobs(&mut a.store);
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        assert_eq!(b.store.ai_providers().len(), 1);
+        assert!(b.secrets.get(&secret).unwrap().is_none());
+        assert!(a.secrets.get(&secret).unwrap().is_none());
+        assert_eq!(b.held(), a.held());
+    }
+
+    #[test]
     fn a_round_read_before_an_edit_is_not_applied() {
         let mut device = Device::new('a');
         let export = device.store.sync_export();
@@ -1887,8 +2575,19 @@ mod tests {
                 auth: sync::Auth::Password,
                 username: Some("root".into()),
                 credential: None,
+                credential_username: None,
                 route: sync::Route::Direct,
                 notes: String::new(),
+                totp: None,
+                login_commands: String::new(),
+                legacy_algorithms: false,
+                login_rules: Vec::new(),
+                backspace: sync::Backspace::Delete,
+                shell_only: false,
+                line_delay_ms: 0,
+                character_delay_ms: 0,
+                history_file: None,
+                charset: sync::Charset::Utf8,
             }),
         };
         let export = store.sync_export();

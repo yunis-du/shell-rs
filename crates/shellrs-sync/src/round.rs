@@ -825,6 +825,29 @@ fn deliverable(
             _ => None,
         })
         .collect();
+    // The hosts that fill in one-time codes, of those that stay.
+    let totp_hosts: BTreeSet<&str> = parsed
+        .iter()
+        .filter_map(|(key, data)| match data {
+            RecordData::Host(host) if host.totp.is_some() => Some(key.id.as_str()),
+            _ => None,
+        })
+        .filter(|id| hosts.contains(id))
+        .collect();
+    // The hidden login rules of the hosts that stay.
+    let hidden_rules: BTreeSet<String> = parsed
+        .iter()
+        .filter(|(key, _)| hosts.contains(key.id.as_str()))
+        .flat_map(|(key, data)| match data {
+            RecordData::Host(host) => host
+                .login_rules
+                .iter()
+                .filter(|rule| rule.hidden)
+                .map(|rule| wire::login_rule_secret_id(&key.id, &rule.id))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
     let credential_kind = |id: &str| match parsed.get(&RecordKey::new(Kind::Credential, id)) {
         Some(RecordData::Credential(credential)) => Some(credential.kind),
         _ => None,
@@ -880,7 +903,14 @@ fn deliverable(
             RecordData::Passphrase(_) | RecordData::PrivateKey(_) => {
                 credential_kind(&key.id) == Some(CredentialKind::Key)
             }
-            RecordData::Credential(_)
+            // A host's, only while it fills in codes.
+            RecordData::Totp(_) => totp_hosts.contains(key.id.as_str()),
+            // A login rule's, only while the rule hides what it sends.
+            RecordData::LoginRulePassword(_) => hidden_rules.contains(&key.id),
+            // A model service's, while the service is there.
+            RecordData::AiKey(_) => has(Kind::AiProvider, &key.id),
+            RecordData::AiProvider(_)
+            | RecordData::Credential(_)
             | RecordData::SnippetCategory(_)
             | RecordData::Password(_)
             | RecordData::ProxyPassword(_) => true,

@@ -7,7 +7,10 @@ use std::rc::Rc;
 use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::*;
 
-use crate::app::{ImportKnownHosts, ImportSshConfig};
+use crate::app::{
+    ImportElecterm, ImportKnownHosts, ImportMobaXterm, ImportSecureCrt, ImportSshConfig,
+    ImportTabby, ImportXshell,
+};
 use crate::host::{ImportOutcome, ImportSource, open_import_dialog};
 use crate::i18n::tn;
 
@@ -30,6 +33,51 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.open_import(ImportSource::KnownHosts, window, cx);
+    }
+
+    pub(super) fn on_import_tabby(
+        &mut self,
+        _: &ImportTabby,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_import(ImportSource::Tabby, window, cx);
+    }
+
+    pub(super) fn on_import_xshell(
+        &mut self,
+        _: &ImportXshell,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_import(ImportSource::Xshell, window, cx);
+    }
+
+    pub(super) fn on_import_mobaxterm(
+        &mut self,
+        _: &ImportMobaXterm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_import(ImportSource::MobaXterm, window, cx);
+    }
+
+    pub(super) fn on_import_securecrt(
+        &mut self,
+        _: &ImportSecureCrt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_import(ImportSource::SecureCrt, window, cx);
+    }
+
+    pub(super) fn on_import_electerm(
+        &mut self,
+        _: &ImportElecterm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_import(ImportSource::Electerm, window, cx);
     }
 
     /// Where 导入 reads from: tests point it at a temporary directory.

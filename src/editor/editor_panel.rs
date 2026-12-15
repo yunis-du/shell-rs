@@ -26,7 +26,9 @@ use crate::sftp::{
     FileStamp, ReadFailure, SaveFailure, SharedLocalDirectoryProvider, TextFile, TextFormat,
     describe_read_failure, read_local_text, write_local_text,
 };
-use crate::shared::{ClosableTabTitle, HostMark, close_tab_items, confirm_danger, soft_tag};
+use crate::shared::{
+    ClosableTabTitle, HostMark, close_tab_items, confirm_danger, soft_tag, tab_bar_suffix,
+};
 
 /// Where an editor reads and writes its file. A remote file goes through
 /// the SFTP tab that opened it, over that tab's connection; a local one
@@ -99,7 +101,7 @@ impl EditorPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let language = language_for(&location.name());
+        let language = language_for(&location.path());
         let (text, format, stamp) = file.into_parts();
         let tab = indentation(language, &text);
         let state = cx.new(|cx| {
@@ -263,7 +265,23 @@ impl EditorPanel {
         }
         // Typing goes on while the file is written; what is saved is this.
         let snapshot = self.state.read(cx).text().clone();
-        let bytes = self.format.encode(&snapshot.to_string());
+        let bytes = match self.format.encode(&snapshot.to_string()) {
+            Ok(bytes) => bytes,
+            // An emoji typed into a GBK file: nothing is written.
+            Err(unencodable) => {
+                self.close_after_save = false;
+                window.push_notification(
+                    Notification::error(t!(
+                        "editor.save.unencodable",
+                        encoding = unencodable.encoding_name(),
+                        character = unencodable.character()
+                    ))
+                    .title(t!("editor.save.failed", name = self.name())),
+                    cx,
+                );
+                return;
+            }
+        };
         let expected = if overwrite { None } else { self.stamp };
         let write = match &self.source {
             EditorSource::Remote { explorer, .. } => {
@@ -637,7 +655,13 @@ impl Panel for EditorPanel {
         )
         .modified(self.dirty)
         .closable(("close-editor", id.0), Box::new(CloseEditor(id)))
+        .listed(CenterTab::Editor(id), panel)
         .context_menu(move |menu, _, cx| tab_menu(menu, id, group.clone(), panel, cx))
+    }
+
+    /// The list of the tabs that do not fit, when some do not.
+    fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        tab_bar_suffix(cx.entity_id(), self.focus_handle(cx), None, cx)
     }
 
     fn dropdown_menu(
