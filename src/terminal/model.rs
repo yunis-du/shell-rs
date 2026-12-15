@@ -153,7 +153,6 @@ pub struct TerminalInteraction {
     /// 选中复制: what a selection takes in goes to the clipboard once the
     /// mouse lets go. Off until the user turns it on.
     pub copy_on_select: bool,
-    pub copy_on_double_click: bool,
     /// 右键行为: the menu, unless the user chooses otherwise.
     pub right_click: ClickAction,
     /// 中键行为 (PR #180): nothing, unless the user chooses otherwise.
@@ -174,7 +173,6 @@ impl Default for TerminalInteraction {
     fn default() -> Self {
         Self {
             copy_on_select: false,
-            copy_on_double_click: true,
             encoding: Default::default(),
             right_click: ClickAction::Menu,
             middle_click: ClickAction::Nothing,

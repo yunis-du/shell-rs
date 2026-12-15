@@ -1001,11 +1001,11 @@ async fn copy_on_select_puts_what_the_mouse_selects_on_the_clipboard(cx: &mut Te
         let mut group = settings.within("group-1");
         assert_eq!(group.within("item-0").find("check").checked(), Some(false));
         assert_eq!(
-            dropdown_value(group.within("item-2").find("btn").label()).as_deref(),
+            dropdown_value(group.within("item-1").find("btn").label()).as_deref(),
             Some("显示菜单")
         );
         assert_eq!(
-            dropdown_value(group.within("item-3").find("btn").label()).as_deref(),
+            dropdown_value(group.within("item-2").find("btn").label()).as_deref(),
             Some("无动作")
         );
         group.within("item-0").click("check", cx);
@@ -1077,7 +1077,7 @@ async fn a_copy_shows_its_character_count_briefly(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn double_click_copies_a_word_by_default_and_can_be_turned_off(cx: &mut TestAppContext) {
+async fn double_click_copies_a_word_only_when_copy_on_select_is_enabled(cx: &mut TestAppContext) {
     use gpui_kit::{MouseDownEvent, MouseUpEvent};
 
     let (handle, _, factory) = terminal_printing(cx, "alpha beta\r\n", "alpha beta").await;
@@ -1117,7 +1117,14 @@ async fn double_click_copies_a_word_by_default_and_can_be_turned_off(cx: &mut Te
             );
         });
     };
-    double_click(cx, "alpha");
+    double_click(cx, "sentinel");
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(CopyTerminal), cx)
+    });
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("alpha".into())
+    );
     in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
     in_frame(cx, handle, |window, cx| {
         window.within("settings").click("0-1", cx)
@@ -1125,14 +1132,14 @@ async fn double_click_copies_a_word_by_default_and_can_be_turned_off(cx: &mut Te
     in_frame(cx, handle, |window, cx| {
         let mut settings = window.within("settings");
         let mut group = settings.within("group-1");
-        let mut toggle = group.within("item-1");
-        assert_eq!(toggle.find("check").checked(), Some(true));
+        let mut toggle = group.within("item-0");
+        assert_eq!(toggle.find("check").checked(), Some(false));
         toggle.click("check", cx);
     });
     in_frame(cx, handle, |window, cx| {
         window.click(("local-terminal-tab", 1_u64), cx)
     });
-    double_click(cx, "sentinel");
+    double_click(cx, "alpha");
 }
 
 #[gpui_kit::test]
@@ -1163,7 +1170,7 @@ async fn terminal_encoding_selection_applies_to_input_after_restart(cx: &mut Tes
     in_frame(cx, handle, |window, cx| {
         let mut settings = window.within("settings");
         let mut group = settings.within("group-1");
-        let mut encoding = group.within("item-6");
+        let mut encoding = group.within("item-5");
         assert_eq!(
             dropdown_value(encoding.find("btn").label()).as_deref(),
             Some("Unicode (UTF-8)")

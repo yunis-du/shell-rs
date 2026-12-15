@@ -629,7 +629,6 @@ fn local_terminal_group(panel: &SettingsPanel) -> SettingGroup {
 fn interaction_group(store: &Entity<SettingsStore>) -> SettingGroup {
     let (reader, writer) = (store.clone(), store.clone());
     let (cursor_reader, cursor_writer) = (store.clone(), store.clone());
-    let (double_reader, double_writer) = (store.clone(), store.clone());
     let (close_reader, close_writer) = (store.clone(), store.clone());
     SettingGroup::new()
         .title(t!("settings.interaction.title"))
@@ -656,28 +655,6 @@ fn interaction_group(store: &Entity<SettingsStore>) -> SettingGroup {
                 .default_value(false),
             )
             .description(t!("settings.interaction.copy_on_select_description")),
-            SettingItem::new(
-                t!("settings.interaction.copy_on_double_click"),
-                SettingField::switch(
-                    move |cx| {
-                        double_reader
-                            .read(cx)
-                            .settings()
-                            .terminal_interaction
-                            .copy_on_double_click
-                    },
-                    move |on, cx| {
-                        double_writer.update(cx, |store, cx| {
-                            store.update(
-                                |settings| settings.terminal_interaction.copy_on_double_click = on,
-                                cx,
-                            )
-                        });
-                    },
-                )
-                .default_value(true),
-            )
-            .description(t!("settings.interaction.copy_on_double_click_description")),
             SettingItem::new(
                 t!("settings.interaction.right_click"),
                 choice_field(

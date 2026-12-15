@@ -271,14 +271,6 @@ settings.encoding.shift_jis:
   zh-CN: 日文 (Shift_JIS)
   en: Japanese (Shift_JIS)
   ja: "日本語 (Shift_JIS)"
-settings.interaction.copy_on_double_click:
-  zh-CN: 双击选中复制
-  en: Copy on double-click
-  ja: "ダブルクリックでコピー"
-settings.interaction.copy_on_double_click_description:
-  zh-CN: 双击选中的词自动复制到剪贴板。
-  en: Automatically copy the word you select by double-clicking.
-  ja: "ダブルクリックで選択した単語をクリップボードにコピーします。"
 settings.interaction.copy_on_select:
   zh-CN: 选中复制
   en: Copy on select
