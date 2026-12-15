@@ -174,6 +174,38 @@ fn split_shortcuts_work_with_a_single_local_terminal_and_leave_other_views_alone
 }
 
 #[gpui_kit::test]
+fn reactivating_in_another_split_pane_moves_the_shade(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace_with_store(cx, HostStore::empty());
+    in_frame(cx, handle, |window, _| window.activate_window());
+    in_frame(cx, handle, |window, cx| {
+        window.click("new-local-terminal", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.press(default_keys("split-terminal-down"), cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(window.find(("local-terminal", 2u64)).focused(), Some(true));
+        assert!(window.find(("dim-local-pane", 1u64)).visible());
+    });
+
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).deactivate_window();
+    in_frame(cx, handle, |window, cx| {
+        assert!(!window.is_window_active());
+        window.click(("local-terminal", 1u64), cx);
+    });
+    in_frame(cx, handle, |window, _| window.activate_window());
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find(("local-terminal", 1u64)).focused(), Some(true));
+        assert_eq!(
+            workspace.read(cx).active_tab(),
+            Some(CenterTab::LocalTerminal(LocalTerminalId(1)))
+        );
+        assert!(window.try_find(("dim-local-pane", 1u64)).is_none());
+        assert!(window.find(("dim-local-pane", 2u64)).visible());
+    });
+}
+
+#[gpui_kit::test]
 fn splitting_one_tab_keeps_other_tabs_full_size_and_restores_its_focused_pane(
     cx: &mut TestAppContext,
 ) {

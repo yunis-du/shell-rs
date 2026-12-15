@@ -664,6 +664,19 @@ impl Workspace {
             // Coming back to ShellRS, the other computers' edits come too.
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
+                    // The click that activates the window can already have moved
+                    // keyboard focus while GPUI was suppressing focus-in events.
+                    let focused = this
+                        .split_tabs
+                        .values()
+                        .flat_map(|panes| panes.read(cx).terminals())
+                        .find(|&tab| {
+                            this.tab_focus_handle(tab, cx)
+                                .is_some_and(|focus| focus.is_focused(window))
+                        });
+                    if let Some(tab) = focused {
+                        this.focus_entered(tab, window, cx);
+                    }
                     this.sync.update(cx, |sync, cx| sync.window_activated(cx));
                 }
             }),
